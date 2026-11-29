@@ -1,7 +1,4 @@
-## 1.1.1
-
-First release on pub.dev after 1.0.1. 1.1.0 was tagged on GitHub but never
-published; its changes ship here.
+## 1.1.0
 
 - Plain Dart package: works without Flutter (`dart pub add nitro_server`);
   Flutter apps keep the same dependency.

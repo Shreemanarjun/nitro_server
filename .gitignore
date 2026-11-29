@@ -57,3 +57,6 @@ macos/FlutterFramework
 benchmark/blackbox/base/
 benchmark/ion_server/.dart_tool/
 benchmark/ion_server/pubspec.lock
+
+# LLVM profile dumps (a coverage-instrumented binary run from the repo root).
+*.profraw

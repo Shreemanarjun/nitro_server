@@ -998,7 +998,7 @@ void main() {
         final lines = <String>[];
         await runZoned(
           () async {
-            await server.use(accessLog(color: false));
+            await server.use(accessLog());
             await server.route(
               HttpMethod.custom,
               '/p',
@@ -1019,9 +1019,10 @@ void main() {
           ),
         );
         expect(lines, hasLength(1));
-        // color: false — the default follows the terminal, so a TTY run is coloured.
+        // The default colour follows the terminal: strip ANSI so a TTY run
+        // matches too.
         expect(
-          lines.single,
+          lines.single.replaceAll(RegExp(r'\x1B\[[0-9;]*m'), ''),
           matches(RegExp(r'^PURGE +200 +\d+(\.\d+)?(µs|ms) +/p$')),
         );
       });

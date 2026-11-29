@@ -501,6 +501,12 @@ struct UvReactor::Conn {
   std::string buf;   // accumulated request bytes
   bool busy = false;  // a request is awaiting its answer (ordered per conn)
   bool closing = false;
+#ifdef NITRO_SERVER_HTTP2
+  // lingerClose: FIN sent, discarding reads until the peer's EOF.
+  bool lingering = false;
+  std::chrono::steady_clock::time_point lingerSince;
+  uv_shutdown_t shutdownReq{};
+#endif
   bool counted = false;    // admitted: liveConns_ (+ per-IP) incremented for it
   std::string peerIp;      // remote IP, for the per-IP cap (empty = not counted)
   std::string clientIp;    // remote IP, always set, reported to handlers
@@ -1242,6 +1248,13 @@ static int uvParseProxyHeader(const std::string& buf, std::string& ip,
 
 void UvReactor::readCb(uv_stream_t* s, ssize_t nread, const uv_buf_t* b) {
   Conn* c = (Conn*)s;
+#ifdef NITRO_SERVER_HTTP2
+  if (c->lingering) {  // finished h2 session: drop bytes, close on EOF
+    if (nread < 0 && !uv_is_closing((uv_handle_t*)s))
+      uv_close((uv_handle_t*)s, &UvReactor::onCloseConn);
+    return;
+  }
+#endif
   if (nread < 0) {
     // A head buffered with an incomplete body at EOF is a truncated request:
     // answer 400 before closing (plaintext only; TLS just closes).
@@ -1529,12 +1542,23 @@ bool UvReactor::feedH2(Conn* c) {
   // response is lost (an h2c reset a fast peer sees before any bytes).
   const bool done = !c->h2->wantRead() && !c->h2->wantWrite() &&
                     !c->h2->hasOpenStreams();
-  if ((fatal || done) && !c->closing) {
-    c->closing = true;
-    if (!uv_is_closing((uv_handle_t*)&c->handle))
-      uv_close((uv_handle_t*)&c->handle, &UvReactor::onCloseConn);
-  }
+  if ((fatal || done) && !c->closing) lingerClose(c);
   return !fatal;
+}
+
+// Loop thread: close a finished h2 session gracefully. FIN goes out after the
+// queued writes (the final GOAWAY); what the peer still sends is discarded
+// until its EOF. Closing with unread bytes makes the kernel answer RST, which
+// can destroy the GOAWAY before the peer reads it (h2spec "connection reset
+// by peer"). The sweep closes a peer that never sends EOF.
+void UvReactor::lingerClose(Conn* c) {
+  c->closing = true;
+  if (uv_is_closing((uv_handle_t*)&c->handle)) return;
+  c->lingering = true;
+  c->lingerSince = Clock::now();
+  if (uv_shutdown(&c->shutdownReq, (uv_stream_t*)&c->handle,
+                  [](uv_shutdown_t*, int) {}) != 0)
+    uv_close((uv_handle_t*)&c->handle, &UvReactor::onCloseConn);
 }
 #endif  // NITRO_SERVER_HTTP2
 
@@ -2158,11 +2182,8 @@ void UvReactor::onAsync(uv_async_t* async) {
         Conn* hc = hit->second;
         hc->h2->respond(batch[i].h2ReqId, batch[i].h2Status,
                         batch[i].h2Headers, std::move(batch[i].bytes));
-        if (!hc->h2->wantRead() && !hc->h2->wantWrite()) {  // session finished
-          hc->closing = true;
-          if (!uv_is_closing((uv_handle_t*)&hc->handle))
-            uv_close((uv_handle_t*)&hc->handle, &UvReactor::onCloseConn);
-        }
+        if (!hc->h2->wantRead() && !hc->h2->wantWrite())  // session finished
+          lp->owner->lingerClose(hc);
       }
       ++i;
       continue;
@@ -2277,6 +2298,12 @@ void UvReactor::onSweep(uv_timer_t* timer) {
       cfg.bodyTimeoutMs > 0 ? cfg.bodyTimeoutMs : cfg.keepAliveTimeoutMs;
   for (auto& kv : lp->conns) {
     Conn* c = kv.second;
+#ifdef NITRO_SERVER_HTTP2
+    // A lingering h2 close whose peer never sent EOF: give up after 2 s.
+    if (c->lingering && now - c->lingerSince >= ms(2000) &&
+        !uv_is_closing((uv_handle_t*)&c->handle))
+      uv_close((uv_handle_t*)&c->handle, &UvReactor::onCloseConn);
+#endif
     if (c->closing) continue;
     // A peer that stopped reading: its write has been pending too long.
     if (c->writePending > 0 &&

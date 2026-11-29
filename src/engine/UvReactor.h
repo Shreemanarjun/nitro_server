@@ -206,6 +206,7 @@ class UvReactor {
 #ifdef NITRO_SERVER_HTTP2
   void createH2Session(Conn* c);        // attach an Http2Session (loop thread)
   bool feedH2(Conn* c);                 // feed buffered bytes to the session
+  void lingerClose(Conn* c);            // FIN, drain to EOF, then close
   int loopIndexOf(const Conn* c) const; // this conn's loop index, for reqLoc
 #endif
   void wsProcess(Conn* c);              // decode WebSocket frames (loop thread)

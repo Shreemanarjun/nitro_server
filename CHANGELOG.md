@@ -1,26 +1,29 @@
 ## 1.1.1
 
-- Fix: on Dart 3.14 / Flutter 3.50 handler responses could hang (408) and TLS
-  requests stalled — the fast response path opened a second engine copy; it now
-  binds through the package's code asset like the generated bindings, and
-  `bind()` no longer opens a `build/lib` engine by path (a second copy).
-- `JsonWriter` binds through the nitro spec (no hand-written FFI); `dispose()`
-  now frees the writer with the matching deallocator.
-- nitro / nitro_generator 0.9.1. The bridge changed, so 1.1.0 prebuilts do not
-  load with this version.
-- macOS prebuilts are built on the latest runner (GitHub retired macOS 14)
-  with every dependency pinned to a macOS 14 floor; still macOS 14+.
-
-## 1.1.0
+First release on pub.dev after 1.0.1. 1.1.0 was tagged on GitHub but never
+published; its changes ship here.
 
 - Plain Dart package: works without Flutter (`dart pub add nitro_server`);
   Flutter apps keep the same dependency.
 - Android and iOS supported: the build hook compiles the engine with a vendored
   libuv (no TLS, brotli or HTTP/2 on mobile).
 - Desktop Flutter loads a single engine copy.
+- Fix: on Dart 3.14 / Flutter 3.50 handler responses could hang (408) and TLS
+  requests stalled — the fast response path opened a second engine copy; it now
+  binds through the package's code asset like the generated bindings, and
+  `bind()` no longer opens a `build/lib` engine by path (a second copy).
 - Fixes: `bind()` on Android/iOS, `jsonWriter` on Android, JSON doubles on
   iOS < 16.3, source build without nghttp2.
+- `JsonWriter` binds through the nitro spec (no hand-written FFI); `dispose()`
+  now frees the writer with the matching deallocator.
+- HTTP/2: a finished session closes gracefully (FIN, then the peer's
+  remaining bytes are drained to EOF, 2 s cap) instead of an abrupt close
+  whose TCP reset could destroy the final GOAWAY.
 - `handlerTimeout` events name the request (`GET /slow after 1002 ms`).
+- nitro / nitro_generator 0.9.2 (lazy async worker start, null-pointer
+  guards).
+- macOS prebuilts are built on the latest runner (GitHub retired macOS 14)
+  with every dependency pinned to a macOS 14 floor; still macOS 14+.
 - Example app: every route type, `tool/smoke.dart`, autostart/port flags.
 - CI: iOS simulator and Android emulator jobs run the smoke test.
 

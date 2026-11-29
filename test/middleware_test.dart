@@ -798,7 +798,7 @@ void main() {
     group('middleware', () {
       test('accessLog formats method, path, status and latency', () async {
         final lines = <String>[];
-        runner.use(accessLog(sink: lines.add));
+        runner.use(accessLog(sink: lines.add, color: false));
         runner.addRoute(
           HttpMethod.get,
           '',
@@ -823,7 +823,7 @@ void main() {
 
       test('accessLog records 500s for throwing handlers', () async {
         final lines = <String>[];
-        runner.use(accessLog(sink: lines.add));
+        runner.use(accessLog(sink: lines.add, color: false));
         runner.addRoute(HttpMethod.get, '', '/blogged', null, (_) async {
           throw StateError('nope');
         });
@@ -998,7 +998,7 @@ void main() {
         final lines = <String>[];
         await runZoned(
           () async {
-            await server.use(accessLog());
+            await server.use(accessLog(color: false));
             await server.route(
               HttpMethod.custom,
               '/p',
@@ -1019,7 +1019,7 @@ void main() {
           ),
         );
         expect(lines, hasLength(1));
-        // New format: method · status · latency(µs/ms) · path, plain off a TTY.
+        // color: false — the default follows the terminal, so a TTY run is coloured.
         expect(
           lines.single,
           matches(RegExp(r'^PURGE +200 +\d+(\.\d+)?(µs|ms) +/p$')),

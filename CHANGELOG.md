@@ -17,8 +17,9 @@
   remaining bytes are drained to EOF, 2 s cap) instead of an abrupt close
   whose TCP reset could destroy the final GOAWAY.
 - `handlerTimeout` events name the request (`GET /slow after 1002 ms`).
-- nitro / nitro_generator 0.9.2 (lazy async worker start, null-pointer
-  guards).
+- nitro / nitro_generator 0.9.3 (lazy async worker start, null-pointer
+  guards; Android: the library no longer carries libc++'s name demangler, so
+  an uncaught C++ exception logs the mangled type name).
 - macOS prebuilts are built on the latest runner (GitHub retired macOS 14)
   with every dependency pinned to a macOS 14 floor; still macOS 14+.
 - Example app: every route type, `tool/smoke.dart`, autostart/port flags.

@@ -5,7 +5,7 @@
 #
 #   benchmark/blackbox/run.sh [--cpus 0-3] [--mem 4g] [--reps 5] \
 #                             [--duration 10s] [--connections 64] \
-#                             [--frameworks "nitro-native nitro-dylib go node dartio shelf ion"]
+#                             [--frameworks "nitro-native nitro-dylib go node dartio shelf ion dox"]
 #                             [--base <git-ref>]
 #
 # --base <ref> is the A/B mode: the tree at <ref> is exported, built the same

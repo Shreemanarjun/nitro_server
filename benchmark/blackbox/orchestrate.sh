@@ -43,6 +43,7 @@ declare -A LAUNCH=(
   [go]="env GOMAXPROCS=$SRV_N ./compare_go_server"
   [node]="env NODE_PROCS=$SRV_N node benchmark/compare_node_server.js"
   [ion]="./ion_server_bin --isolates $SRV_N"
+  [dox]="./dox_server_cli/bundle/bin/server --isolates $SRV_N"
 )
 # Config disclosure for the report.
 declare -A CONFIG=(
@@ -54,6 +55,7 @@ declare -A CONFIG=(
   [go]="net/http; GOMAXPROCS=$SRV_N"
   [node]="http + cluster; NODE_PROCS=$SRV_N workers"
   [ion]="ion_web 0.1.2 + ion_router 0.1.1; shared isolates=$SRV_N (SO_REUSEPORT, pure-Dart HTTP/1.1 over dart:io sockets)"
+  [dox]="dox_core on its default server dox_http_native (Rust HTTP parsing, handlers in Dart); totalIsolate=$SRV_N (SO_REUSEPORT); parity config: default response headers cleared like dartio/shelf, CORS off, HTTP/1.1 only"
 )
 FRAMEWORKS="${FRAMEWORKS:-nitro-native nitro-dylib go node dartio shelf ion}"
 

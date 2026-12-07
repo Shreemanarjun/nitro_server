@@ -1,0 +1,7 @@
+name: dox_server_bench
+description: dox_core side of the blackbox benchmark (same routes, byte-identical bodies as compare.dart / compare_go_server.go).
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  dox_core: ^3.2.13

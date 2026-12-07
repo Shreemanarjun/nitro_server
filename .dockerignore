@@ -22,3 +22,5 @@ doc/
 .github/
 *.iml
 benchmark/ion_server/.dart_tool/
+benchmark/dox_server/.dart_tool/
+benchmark/dox_server/build/

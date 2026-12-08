@@ -64,4 +64,30 @@ void main() {
     expect(e.streamMaxBufferBytes, 2048);
     expect(e.maxBufferedBodyBytes, 32 * 1024 * 1024);
   });
+
+  test('io: auto by default, either mode on request', () {
+    expect(const ServerConfig().io, ServerIo.auto);
+    expect(ServerDefaults.io, ServerIo.auto);
+    expect(ServerConfig.fromEnv({'IO': 'auto'}).io, ServerIo.auto);
+    final isolates = const ServerConfig().copyWith(io: ServerIo.isolates);
+    expect(isolates.io, ServerIo.isolates);
+    expect(isolates.copyWith(port: 1).io, ServerIo.isolates);
+    expect(ServerConfig.fromEnv({'IO': 'isolates'}).io, ServerIo.isolates);
+    expect(ServerConfig.fromEnv({'IO': 'Threads'}).io, ServerIo.engineThreads);
+    expect(
+      ServerConfig.fromEnv({'IO': 'engineThreads'}).io,
+      ServerIo.engineThreads,
+    );
+    expect(ServerConfig.fromEnv({}, base: isolates).io, ServerIo.isolates);
+    expect(
+      () => ServerConfig.fromEnv({'IO': 'fibers'}),
+      throwsA(
+        isA<FormatException>().having(
+          (e) => e.message,
+          'message',
+          'IO must be auto/threads/isolates, got "fibers"',
+        ),
+      ),
+    );
+  });
 }

@@ -1197,6 +1197,40 @@ void main() {
       server = null;
     }, skip: skipReason);
 
+    test('answers reuse their header bytes only while the strings are the '
+        'same', () async {
+      // Without a per-response Server-Timing value the encoded header list of
+      // one answer can serve the next: it must, and only for the same strings.
+      server = await NitroServer.bind(
+        const ServerConfig(responseTiming: false),
+      );
+      await server!.get('/text', (_) => ResponseContext.text('t'));
+      await server!.get('/json', (_) => ResponseContext.jsonBody({'j': 1}));
+      await server!.get(
+        '/custom',
+        (_) => ResponseContext.text('c', headers: {'x-kind': 'custom'}),
+      );
+      final port = server!.port;
+      Future<(String?, String?, String)> answer(String path) async {
+        final res = await _get(port, path);
+        return (
+          res.headers.value('content-type'),
+          res.headers.value('x-kind'),
+          res.body,
+        );
+      }
+
+      const text = 'text/plain; charset=utf-8';
+      const json = 'application/json; charset=utf-8';
+      expect(await answer('/text'), (text, null, 't'));
+      expect(await answer('/text'), (text, null, 't')); // the same strings
+      expect(await answer('/json'), (json, null, '{"j":1}')); // same count
+      expect(await answer('/text'), (text, null, 't'));
+      expect(await answer('/custom'), (text, 'custom', 'c')); // one more
+      expect(await answer('/json'), (json, null, '{"j":1}'));
+      expect(await answer('/json'), (json, null, '{"j":1}'));
+    }, skip: skipReason);
+
     test('matches a literal route and echoes the method', () async {
       server = await NitroServer.bind();
       await server!.route(HttpMethod.get, '/hello', (request) async {

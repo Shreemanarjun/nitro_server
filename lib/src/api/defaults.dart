@@ -4,7 +4,7 @@
 /// `ServerConfig(maxBodyBytes: ServerDefaults.maxBodyBytes * 4)`.
 library;
 
-import 'context.dart' show HttpProtocol, ServerConfig;
+import 'context.dart' show HttpProtocol, ServerConfig, ServerIo;
 
 abstract final class ServerDefaults {
   static const host = '127.0.0.1';
@@ -15,6 +15,7 @@ abstract final class ServerDefaults {
   static const keepAliveTimeout = Duration(seconds: 5);
   static const maxRequestsPerConnection = 100;
   static const workerThreads = 0;
+  static const io = ServerIo.auto;
   static const isolates = 1;
   static const maxConnections = 0;
   static const maxConnectionsPerIp = 0;

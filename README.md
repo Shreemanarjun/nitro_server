@@ -462,6 +462,7 @@ final server = await NitroServer.bind(
 | `host`, `port`, `backlog` | `127.0.0.1`, `0`, `128` | bind address (IPv6 and `::` ok), port (`0` = free), listen backlog |
 | `isolates` | `1` | handler isolates; `0` = one per core (needs `setup`); raise for CPU-bound handlers |
 | `workerThreads` | `0` | libuv loop threads; `0` = one per core |
+| `io` | `ServerIo.auto` | which threads run the socket loops: each isolate its own when there are several, the engine's threads for one (see [Isolate-driven I/O](#isolate-driven-io)) |
 | `defaultTimeout` | 30 s | handler deadline, 408 past it and the request is released; `Duration.zero` disables |
 | `keepAliveTimeout`, `maxRequestsPerConnection` | 5 s, `100` | idle deadline between requests; requests per connection (`0` = unbounded) |
 | `headerTimeout` | idle timeout | absolute deadline from the first byte of a request head / TLS handshake |
@@ -515,7 +516,7 @@ final server = await NitroServer.bind(ServerConfig.fromEnv(Platform.environment)
 // MAX_CONNECTIONS_PER_IP MAX_REQUESTS_PER_CONNECTION MAX_IN_FLIGHT_REQUESTS MAX_CONNECTION_AGE_MS
 // KEEP_ALIVE_TIMEOUT_MS DEFAULT_TIMEOUT_MS HEADER_TIMEOUT_MS WRITE_TIMEOUT_MS BODY_TIMEOUT_MS
 // STREAM_IDLE_TIMEOUT_MS STREAM_MAX_BUFFER_BYTES WS_IDLE_TIMEOUT_MS WS_MAX_BUFFER_BYTES
-// WS_COMPRESSION RESPONSE_TIMING EXPOSE_ERROR_DETAILS PROXY_PROTOCOL HTTP_PROTOCOL
+// WS_COMPRESSION RESPONSE_TIMING EXPOSE_ERROR_DETAILS PROXY_PROTOCOL HTTP_PROTOCOL IO
 // TLS_CERT_FILE+TLS_KEY_FILE | TLS_CERT_PEM+TLS_KEY_PEM TLS_MIN_VERSION (1.2|1.3)
 // TLS_CIPHERS TLS_CIPHER_SUITES TLS_CLIENT_CA_FILE | TLS_CLIENT_CA_PEM
 // A value that does not parse throws FormatException.
@@ -530,6 +531,33 @@ final server = await NitroServer.bind(
 );
 server.reloadTls(const TlsConfig(certFile: 'renewed.pem', keyFile: 'renewed.key')); // no downtime
 ```
+
+### Isolate-driven I/O
+
+A server with more than one isolate (`isolates` and a `setup`) has each isolate
+run the socket loop of its own connections: a request is read, handled and
+answered on one thread, with no hand-off between threads. A server with one
+isolate keeps the engine's loop threads, which serve it faster. `io` overrides
+the choice:
+
+```dart
+const ServerConfig(isolates: 0, io: ServerIo.engineThreads); // always the engine's threads
+const ServerConfig(io: ServerIo.isolates); // the isolate runs its loop, even alone
+```
+
+- Two server cores, two isolates, `GET /hello`: 301k req/s against 198k with
+  engine threads, p99 0.50 ms against 0.68 ms; `POST /echo` 220k against 104k
+  ([measurements](benchmark/blackbox/ANALYSIS-dox.md)).
+- One thread per isolate; `workerThreads` is unused in that mode.
+- An isolate takes up to 32 requests per turn and writes their answers
+  together on its next one. To a client on the same machine (a proxy, a load
+  generator) that is what keeps each write cheap.
+- A handler that holds its isolate also holds that isolate's sockets (accepts,
+  reads, timeouts) until it returns. Answers already given do not wait with
+  them: the engine sends those itself within about 5 ms. Keep handlers short
+  or asynchronous, as on any event loop, or choose `ServerIo.engineThreads`.
+- Windows always uses engine threads. `NITRO_SERVER_IO=isolates` (or `threads`)
+  overrides the config for a whole process.
 
 ## Production
 

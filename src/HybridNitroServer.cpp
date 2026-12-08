@@ -24,6 +24,7 @@
 
 #include "../lib/src/generated/cpp/nitro_server.native.g.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -31,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include "dart_api_dl.h"  // Dart_PostInteger_DL: the isolate-driven loop's wake
 #include "engine/Brotli.h"
 #include "engine/JsonWriter.h"
 #include "engine/Common.h"
@@ -143,6 +145,17 @@ class BridgeEmitter final : public Emitter {
     bridge_->emit_wsMessages(msg);
   }
 
+  // Isolate-driven I/O: the loop this isolate runs has work while it is idle.
+  // Runs on the loop's waiter thread; posting needs no isolate.
+  void emitWake() override {
+    const int64_t port = wakePort_.load(std::memory_order_acquire);
+    if (port != 0) Dart_PostInteger_DL(port, 1);
+  }
+
+  void setWakePort(int64_t port) {
+    wakePort_.store(port, std::memory_order_release);
+  }
+
   void emitEvent(ServerEventKind kind, int64_t requestId,
                  const std::string& message) override {
     RawServerEvent ev;
@@ -156,6 +169,7 @@ class BridgeEmitter final : public Emitter {
 
  private:
   HybridNitroServerNative* bridge_;
+  std::atomic<int64_t> wakePort_{0};
 };
 
 class HybridNitroServerImpl final : public HybridNitroServerNative {
@@ -281,6 +295,7 @@ class HybridNitroServerImpl final : public HybridNitroServerNative {
     cfg.tlsClientCaPem = raw.tls.clientCaPem;
     cfg.tlsClientCaFile = raw.tls.clientCaFile;
     cfg.proxyProtocol = raw.proxyProtocol;
+    cfg.inlineIo = raw.isolateIo;
     server_->configure(cfg);
   }
 
@@ -349,6 +364,25 @@ class HybridNitroServerImpl final : public HybridNitroServerNative {
         reinterpret_cast<Emitter*>(static_cast<uintptr_t>(id)));
   }
 
+  int64_t claimLoop(int64_t wakePort) override {
+    emitter_.setWakePort(wakePort);
+    loop_ = server_->claimLoop(&emitter_);
+    return loop_;
+  }
+
+  int64_t pollLoop() override {
+    if (loop_ < 0) loop_ = server_->loopOf(&emitter_);  // dealt at start()
+    return server_->pollLoop(loop_);
+  }
+
+  int64_t batchLength() override {
+    return static_cast<int64_t>(server_->batchLength(loop_));
+  }
+
+  void* batchData() override {
+    return const_cast<uint8_t*>(server_->batchData(loop_));
+  }
+
   void respondFile(int64_t requestId, int64_t status, NitroCppBuffer headers,
                    const std::string& path, int64_t offset,
                    int64_t length) override {
@@ -358,6 +392,7 @@ class HybridNitroServerImpl final : public HybridNitroServerNative {
     } catch (...) {
       return;  // Malformed blob: drop rather than crash the connection.
     }
+    const Engine::CallerLoop own(loop_);
     server_->respondFile(requestId, status, hs, path, offset, length);
   }
 
@@ -365,13 +400,27 @@ class HybridNitroServerImpl final : public HybridNitroServerNative {
                const uint8_t* body, size_t body_length) override {
     // Deep-copy under the call: `headers` and `body` die with the arena.
     // `headers` is an indexed argument list — see Wire.h.
-    std::vector<Header> hs;
-    try {
-      hs = decodeHeaderList(headers);
-    } catch (...) {
-      return;  // Malformed blob: drop rather than crash the connection.
+    // Most answers of a server carry the same header bytes as the one before
+    // (Dart reuses its encoding too): decode and build their lines only when
+    // the bytes change.
+    static thread_local std::string wire;  // the bytes `hs` was decoded from
+    static thread_local std::vector<Header> hs;
+    static thread_local std::string lines;  // Engine::headerLines(hs)
+    static thread_local bool held = false;
+    if (!held || wire.size() != headers.size ||
+        std::memcmp(wire.data(), headers.data, headers.size) != 0) {
+      held = false;
+      try {
+        decodeHeaderListInto(headers, hs);
+      } catch (...) {
+        return;  // Malformed blob: drop rather than crash the connection.
+      }
+      wire.assign(reinterpret_cast<const char*>(headers.data), headers.size);
+      lines = Engine::headerLines(hs);
+      held = true;
     }
-    server_->respond(requestId, status, hs, body, body_length);
+    const Engine::CallerLoop own(loop_);
+    server_->respond(requestId, status, hs, body, body_length, &lines);
   }
 
   void ackBody(int64_t requestId, int64_t ackedChunks) override {
@@ -387,12 +436,14 @@ class HybridNitroServerImpl final : public HybridNitroServerNative {
     } catch (...) {
       return;  // Malformed blob: drop rather than crash the connection.
     }
+    const Engine::CallerLoop own(loop_);
     server_->startStream(requestId, status, hs);
   }
 
   void sendStreamChunk(int64_t requestId, const uint8_t* chunk,
                        size_t chunk_length, bool last) override {
     // Deep-copy happens in the engine call: the arena dies on return.
+    const Engine::CallerLoop own(loop_);
     server_->sendStreamChunk(requestId, chunk, chunk_length, last);
   }
 
@@ -400,17 +451,20 @@ class HybridNitroServerImpl final : public HybridNitroServerNative {
                  size_t payload_length, bool binary, bool compressed) override {
     // Whatever the socket does not take right now is copied into the
     // session's queue inside the call: nothing outlives the arena.
+    const Engine::CallerLoop own(loop_);
     return server_->wsSend(connectionId, payload, payload_length, binary,
                            compressed);
   }
 
   void wsClose(int64_t connectionId, int64_t code) override {
+    const Engine::CallerLoop own(loop_);
     server_->wsClose(connectionId, (int)code);
   }
 
  private:
   BridgeEmitter emitter_;
   std::shared_ptr<Engine> server_;  // Engine = UvReactor (libuv reactor)
+  int loop_ = -1;  // the loop this isolate runs (isolate-driven I/O), else -1
 };
 
 }  // namespace

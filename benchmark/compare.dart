@@ -155,6 +155,10 @@ int _workers = 0;
 /// only, 0 = auto-size from the CPU count).
 int _isolates = 1;
 
+/// Which threads run nitro's socket loops (`--io threads` or `--io isolates`;
+/// default: `ServerIo.auto`, the package default).
+ServerIo _io = ServerIo.auto;
+
 String _connHeader() => _keepAlive ? 'keep-alive' : 'close';
 
 // ── Servers ──────────────────────────────────────────────────────────────────
@@ -639,6 +643,7 @@ Future<NitroServer> _startNitroServer() async {
   final config = ServerConfig(
     workerThreads: _workers,
     isolates: _isolates,
+    io: _io,
     responseTiming: false,
     serverHeader: null,
     keepAliveHeader: false,
@@ -1412,6 +1417,11 @@ Future<void> main(List<String> args) async {
   final raw = args.contains('--raw');
   _workers = _flagInt(args, '--workers', 0);
   _isolates = _flagInt(args, '--isolates', 1);
+  _io = switch (_flagStr(args, '--io')) {
+    'isolates' => ServerIo.isolates,
+    'threads' => ServerIo.engineThreads,
+    _ => ServerIo.auto,
+  };
 
   // Dart-only loading: Flutter apps skip this (the tooling bundles the
   // library); `dart run` / the compiled exe needs the explicit open.

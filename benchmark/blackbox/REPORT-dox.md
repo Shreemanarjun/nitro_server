@@ -2,7 +2,11 @@
 
 Throughput + full latency distribution + peak memory, one run, medians over reps.
 
-**Headline (2 server cores, 2026-12-07):** dox_core 3.2.13 on its default Rust server (dox_http_native 3.2.12) answers the light handler routes at **2.0–2.3× nitro's req/s** (251–290k vs 124–131k) with a much flatter tail (p99 ≈ 0.5 ms vs 3.2–3.4 ms), is 1.26× on `POST /echo` (106k vs 84k) and peaks at about half the memory (23 vs 49 MB). nitro leads on `/work` (CPU-bound JSON: 22.2k vs 18.5k, 1.2×) and is level on the engine-served `/static` (293k vs 285k).
+**Superseded (2026-12-08):** this is the run from before isolate-driven I/O.
+With the 1.1.0 default nitro is at 1.01–1.10× dox on the light routes here
+(both at the load generator's ceiling), 1.5× on `/work` and 2.0× on a 4 KiB
+`POST`; on one server core 0.94–1.05×. Numbers and method:
+[ANALYSIS-dox.md](ANALYSIS-dox.md).
 
 Reading the numbers:
 

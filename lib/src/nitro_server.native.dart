@@ -250,6 +250,11 @@ class RawServerConfig {
 
   /// Send `Keep-Alive: timeout=N` with `Connection: keep-alive`. Default on.
   final bool keepAliveHeader;
+
+  /// Isolate-driven I/O: the engine starts no loop threads; each isolate
+  /// runs a loop it claimed ([NitroServerNative.claimLoop]). Ignored on
+  /// Windows.
+  final bool isolateIo;
   final RawTlsConfig tls;
 
   const RawServerConfig({
@@ -277,6 +282,7 @@ class RawServerConfig {
     this.proxyProtocol = false,
     this.http2 = true,
     this.keepAliveHeader = true,
+    this.isolateIo = false,
     this.tls = const RawTlsConfig(),
   });
 }
@@ -659,6 +665,31 @@ abstract class NitroServerNative extends HybridObject {
   /// isolate declared dead must stop being dealt requests. Idempotent; true
   /// when the emitter was attached.
   bool detachEmitter(int id);
+
+  /// Isolate-driven I/O: gives the calling isolate one of the engine's socket
+  /// loops to run itself, so a request is read, handled and answered on one
+  /// thread. Returns the loop's index, -1 when the engine runs its loops on
+  /// its own threads, or -2 before [start], which then gives every claimer
+  /// a loop and posts to its [wakePort]. The engine also posts to [wakePort]
+  /// (a `RawReceivePort`'s native port) whenever the loop has work while the
+  /// isolate is idle.
+  int claimLoop(int wakePort);
+
+  /// Runs the claimed loop once without blocking: accepts, reads, parses,
+  /// emits request heads and finishes writes. Returns the number of
+  /// callbacks it ran; 0 means the loop was idle and the engine now watches
+  /// it for this isolate (see [claimLoop]); -1 once the loop is closed.
+  int pollLoop();
+
+  /// Bytes the last [pollLoop] produced for this isolate: request heads and
+  /// body chunks as flat records, in arrival order (layout in UvReactor.cpp,
+  /// `LoopSink`). 0 when it produced none.
+  @nitroFast
+  int batchLength();
+
+  /// The records counted by [batchLength]. Valid until the next [pollLoop].
+  @nitroFast
+  NativeHandle<Uint8> batchData();
 
   /// Answers a pending request with [length] bytes of the file at [path]
   /// starting at [offset] (`length` `< 0` means to the end). The status

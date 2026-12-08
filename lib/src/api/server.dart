@@ -138,7 +138,8 @@ class NitroServer with RouteRegistrar<NitroServer> {
         notice: runner.emitNotice,
       );
     }
-    server._port = runner.start(config);
+    // The resolved isolate count: `ServerIo.auto` decides on it.
+    server._port = runner.start(config.copyWith(isolates: isolates));
     server._config = config.copyWith(port: server._port, isolates: isolates);
     return server;
   }

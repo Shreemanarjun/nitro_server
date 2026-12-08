@@ -36,6 +36,8 @@ export DYLD_LIBRARY_PATH="/opt/homebrew/lib:${DYLD_LIBRARY_PATH:-}" # harmless o
 # dart-build-cli bundle. Every CPU-scaling side is given SRV_N cores.
 declare -A LAUNCH=(
   [nitro-native]="build/native_cli/bundle/bin/compare --keep-alive --isolates $SRV_N --workers $SRV_N --serve nitro"
+  [nitro-threads]="build/native_cli/bundle/bin/compare --keep-alive --isolates $SRV_N --workers $SRV_N --io threads --serve nitro"
+  [nitro-isolates]="build/native_cli/bundle/bin/compare --keep-alive --isolates $SRV_N --io isolates --serve nitro"
   [nitro-dylib]="env NITRO_SERVER_DYLIB=/app/build/lib/libnitro_server.so ./compare_dylib --keep-alive --isolates $SRV_N --workers $SRV_N --serve nitro"
   [nitro-base]="env NITRO_SERVER_DYLIB=/app/libnitro_server_base.so ./compare_dylib_base --keep-alive --isolates $SRV_N --workers $SRV_N --serve nitro"
   [dartio]="./compare_dylib --keep-alive --isolates $SRV_N --serve dartio"
@@ -47,7 +49,9 @@ declare -A LAUNCH=(
 )
 # Config disclosure for the report.
 declare -A CONFIG=(
-  [nitro-native]="@Native code asset; isolates=$SRV_N, engine event loops=$SRV_N; parity config: no Server-Timing/x-server/Keep-Alive line, no per-request timeout, HTTP/1.1 only, no metrics recording"
+  [nitro-native]="@Native code asset; isolates=$SRV_N, each running its own socket loop (ServerConfig.io default: auto); parity config: no Server-Timing/x-server/Keep-Alive line, no per-request timeout, HTTP/1.1 only, no metrics recording"
+  [nitro-threads]="nitro-native with ServerConfig(io: ServerIo.engineThreads): $SRV_N engine loop threads hand requests to the $SRV_N isolates (the model before isolate-driven I/O); same binary and parity config as nitro-native"
+  [nitro-isolates]="nitro-native with ServerConfig(io: ServerIo.isolates): every isolate runs its own socket loop even when there is only one (the default picks engine threads for a single isolate)"
   [nitro-dylib]="DynamicLibrary; isolates=$SRV_N (engine fans CPU work across them)"
   [nitro-base]="A/B baseline — the tree at ${BASE_REF:-?}, same build as nitro-dylib; isolates=$SRV_N"
   [dartio]="dart:io HttpServer; shared isolates=$SRV_N (SO_REUSEPORT)"

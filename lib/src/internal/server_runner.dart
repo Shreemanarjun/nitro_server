@@ -21,7 +21,10 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
+import 'dart:ffi' show NativePort, Uint8Pointer;
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import '../api/context.dart';
@@ -59,6 +62,28 @@ class _RouteEntry {
 /// middleware (outermost first) around the handler it is given. The identity
 /// transform — no middleware — returns the handler untouched.
 typedef HandlerComposer = RequestHandler Function(RequestHandler handler);
+
+/// The last 1024 ids added. A `Set` that drops its `first` on every add
+/// rescans the slots it emptied (1.4 µs per request, measured); a ring of ids
+/// beside a hash set does both in constant time. Ids are positive.
+final class _RecentIds {
+  static const _size = 1024;
+  final _ring = List<int>.filled(_size, -1);
+  final _live = HashSet<int>();
+  var _next = 0;
+
+  void add(int id) {
+    if (!_live.add(id)) return;
+    final oldest = _ring[_next];
+    if (oldest >= 0) _live.remove(oldest);
+    _ring[_next] = id;
+    _next = (_next + 1) & (_size - 1);
+  }
+
+  bool contains(int id) => _live.contains(id);
+
+  Set<int> get ids => {..._live};
+}
 
 class _Pending {
   _Pending(this.head);
@@ -175,7 +200,7 @@ class ServerRunner {
   /// to outlive the request. Unbounded growth is not an option (ids are
   /// process-monotonic), hence the same 1024-entry bound as [_boundEarly]:
   /// duplicates arrive back-to-back, never a thousand requests later.
-  final _completed = <int>{};
+  final _completed = _RecentIds();
   final _early = <int, List<Uint8List>>{};
   final _earlyErrors = <int, String>{};
   final _earlyComplete = <int>{};
@@ -217,7 +242,7 @@ class ServerRunner {
   /// post-close frame from one that beat its open. Ids only grow, so FIFO
   /// eviction keeps the recent ones; an evicted id's late frame is parked in
   /// [_wsEarly] (bounded) and dropped with it.
-  final _wsOpened = <int>{};
+  final _wsOpened = _RecentIds();
 
   /// Cumulative ack count per WebSocket connection id. The engine's `ackBody`
   /// second argument is an absolute cumulative sequence (it frees every tracked
@@ -342,7 +367,7 @@ class ServerRunner {
 
   /// Test seam: every WebSocket connection id ever opened (sessions remove
   /// themselves on close, so liveness alone cannot prove an open happened).
-  Set<int> get wsOpenedIdsForTesting => {..._wsOpened};
+  Set<int> get wsOpenedIdsForTesting => _wsOpened.ids;
 
   /// Test seam: total frames parked awaiting their session's open.
   int get wsEarlyFrameCountForTesting =>
@@ -371,13 +396,12 @@ class ServerRunner {
   /// deferred cumulative body ack (one FFI crossing instead of one per chunk).
   void _complete(int requestId) {
     // A streaming handler that answered early: nothing more can be read.
-    _pending[requestId]?.stream?.close();
-    _pending.remove(requestId);
+    _pending.remove(requestId)?.stream?.close();
     _completed.add(requestId);
-    if (_completed.length > 1024) _completed.remove(_completed.first);
     // Flush the deferred body ack: one cumulative ackBody call per request
     // instead of one per 64 KiB body chunk. The native side frees all
     // payloads with seq < ackedUpTo, so a single cumulative ack is safe.
+    if (_acked.isEmpty) return; // the usual request carried no body
     final acked = _acked.remove(requestId);
     if (acked != null && acked > 0) {
       _native.ackBody(requestId, acked);
@@ -661,6 +685,11 @@ class ServerRunner {
         maxInFlightRequests: config.maxInFlightRequests,
         proxyProtocol: config.proxyProtocol,
         keepAliveHeader: config.keepAliveHeader,
+        // auto: the isolates run the loops once there is more than one of
+        // them (measured faster); a single isolate keeps the engine's threads.
+        isolateIo:
+            config.io == ServerIo.isolates ||
+            (config.io == ServerIo.auto && config.isolates > 1),
         // HTTP/1.1 is always served; the engine's h2 path turns on for http2
         // and above (h3 is not implemented yet, so it caps at h2).
         http2: config.protocol != HttpProtocol.http1,
@@ -677,8 +706,15 @@ class ServerRunner {
         ),
       ),
     );
+    _claimLoop();
     final status = _native.start();
-    return throwIfFailed(status, operation: 'start');
+    try {
+      return throwIfFailed(status, operation: 'start');
+    } catch (_) {
+      _wakePort?.close(); // nothing will ever post to it
+      _wakePort = null;
+      rethrow;
+    }
   }
 
   void stop() {
@@ -700,6 +736,9 @@ class ServerRunner {
   /// [deadline] passes. The caller then closes.
   Future<void> drain(Duration deadline) async {
     if (_closed) return;
+    // Isolate-driven I/O: take in what already reached this isolate's loop,
+    // so the drain refuses only connections that arrive from now on.
+    _poll();
     try {
       _native.beginDrain();
     } catch (_) {
@@ -733,6 +772,205 @@ class ServerRunner {
     _collectMetrics = collectMetrics;
     _exposeErrorDetails = exposeErrorDetails;
     _wsMaxBufferBytes = wsMaxBufferBytes;
+    _claimLoop();
+  }
+
+  // ── Isolate-driven I/O ─────────────────────────────────────────────────────
+
+  /// The engine posts here when this isolate's loop has work while idle.
+  RawReceivePort? _wakePort;
+
+  /// A [_poll] is already queued on the event loop (a message to
+  /// [_wakePort] from this isolate).
+  bool _pollQueued = false;
+
+  /// Asks the engine for a socket loop to run on this isolate. When it gives
+  /// one (isolate-driven I/O), requests are read, handled and answered on this
+  /// thread: [_pump] runs the loop, the heads it emits arrive on the usual
+  /// streams, and answers are written by the answering call itself.
+  void _claimLoop() {
+    if (_wakePort != null) return;
+    final port = RawReceivePort();
+    int loop;
+    try {
+      loop = _native.claimLoop(port.sendPort.nativePort);
+    } catch (_) {
+      loop = -1; // a fake, or an engine that runs its own loop threads
+    }
+    if (loop == -1) {
+      port.close();
+      return;
+    }
+    // A raw port's handler runs in the root zone. Handlers belong in the zone
+    // the server was started in, like the stream callbacks of the other mode.
+    // The engine posts 1; this isolate posts null to queue its next poll
+    // behind its other events. (A zero-duration `Timer` would do, but every
+    // timer event makes the VM re-arm its timer thread: a write and a wake.)
+    final zone = Zone.current;
+    port.handler = (Object? message) {
+      if (message == null) {
+        _pollQueued = false;
+      } else if (_pollQueued) {
+        return; // the queued poll covers this wake
+      }
+      zone.runGuarded(_poll);
+    };
+    _wakePort = port;
+    // -2: the engine has not started. It deals this isolate a loop at start
+    // and posts to the port, which begins the pumping.
+    if (loop >= 0) _poll();
+  }
+
+  /// Runs this isolate's loop once and handles what it read. While it finds
+  /// work it queues itself again; when it finds none the engine watches the
+  /// loop and posts to [_wakePort].
+  void _poll() {
+    final port = _wakePort;
+    // Not from inside a batch (a handler that drains, say): the next poll
+    // would refill the buffer the batch is being read from.
+    if (_closed || port == null || _batchUs >= 0) return;
+    final ran = _native.pollLoop();
+    if (ran > 0) {
+      final length = _native.batchLength();
+      if (length > 0) {
+        // Read in place: every string and body chunk is copied out as its
+        // record is handled, and the engine refills the buffer only on the
+        // next poll.
+        _onBatch(_native.batchData().pointer.asTypedList(length));
+      }
+      if (!_pollQueued) {
+        _pollQueued = true;
+        port.sendPort.send(null);
+      }
+    } else if (ran < 0) {
+      port.close();
+      _wakePort = null;
+    }
+  }
+
+  static final Uint8List _noBytes = Uint8List(0);
+
+  /// The clock when the batch being handled was read (one reading for all of
+  /// its requests), or -1 outside a batch.
+  int _batchUs = -1;
+
+  /// Handles the records one poll produced, in the order the engine read
+  /// them: request heads and body chunks (layout: `LoopSink`, UvReactor.cpp).
+  void _onBatch(Uint8List bytes) {
+    _batchUs = _clock.elapsedMicroseconds;
+    try {
+      _readBatch(bytes);
+    } finally {
+      _batchUs = -1;
+    }
+  }
+
+  void _readBatch(Uint8List bytes) {
+    final data = ByteData.sublistView(bytes);
+    var at = 0;
+    String text() {
+      final length = data.getUint32(at, Endian.little);
+      at += 4;
+      if (length == 0) return '';
+      final value = _text(bytes, data, at, at + length);
+      at += length;
+      return value;
+    }
+
+    while (at < bytes.length) {
+      final kind = bytes[at];
+      final requestId = data.getInt64(at + 4, Endian.little);
+      switch (kind) {
+        case 1:
+          final method = RawServerMethod.values[bytes[at + 1]];
+          final flags = bytes[at + 2];
+          final contentLength = data.getInt64(at + 12, Endian.little);
+          at += 20;
+          final customMethod = text();
+          final path = text();
+          final query = text();
+          final packedHeaders = text();
+          final routePattern = text();
+          final clientIp = text();
+          final count = data.getUint32(at, Endian.little);
+          at += 4;
+          _onHead(
+            RawIncomingRequest(
+              requestId: requestId,
+              method: method,
+              customMethod: customMethod,
+              path: path,
+              query: query,
+              packedHeaders: packedHeaders,
+              contentLength: contentLength,
+              hasBody: flags & 1 != 0,
+              bodyComplete: flags & 2 != 0,
+              routePattern: routePattern,
+              params: count == 0
+                  ? const []
+                  : [
+                      for (var i = 0; i < count; i++)
+                        RawRouteParam(name: text(), value: text()),
+                    ],
+              clientIp: clientIp,
+            ),
+            once: true,
+          );
+        case 2:
+          final end = at + 16 + data.getUint32(at + 12, Endian.little);
+          _onChunk(
+            RawBodyChunk(
+              bytes: Uint8List.sublistView(bytes, at + 16, end),
+              requestId: requestId,
+              kind: RawBodyKind.data.index,
+              aux: 0,
+            ),
+          );
+          at = end;
+        case 3:
+          _onChunk(
+            RawBodyChunk(
+              bytes: _noBytes,
+              requestId: requestId,
+              kind: RawBodyKind.end.index,
+              aux: 0,
+            ),
+          );
+          at += 12;
+        default: // 4: a body error
+          final end = at + 20 + data.getUint32(at + 16, Endian.little);
+          _onChunk(
+            RawBodyChunk(
+              bytes: Uint8List.sublistView(bytes, at + 20, end),
+              requestId: requestId,
+              kind: RawBodyKind.error.index,
+              aux: data.getUint32(at + 12, Endian.little),
+            ),
+          );
+          at = end;
+      }
+    }
+  }
+
+  /// [bytes] from [start] to [end] as text: ASCII directly (checked eight
+  /// bytes at a time through [data], the same bytes), anything else through
+  /// the UTF-8 decoder.
+  static String _text(Uint8List bytes, ByteData data, int start, int end) {
+    var i = start;
+    var high = 0;
+    for (; i + 8 <= end; i += 8) {
+      high |= data.getUint64(i, Endian.host);
+    }
+    for (; i < end; i++) {
+      high |= bytes[i];
+    }
+    if (high & 0x8080808080808080 == 0) {
+      return String.fromCharCodes(bytes, start, end);
+    }
+    return utf8.decode(
+      Uint8List.sublistView(bytes, start, end),
+      allowMalformed: true,
+    );
   }
 
   /// The fast path needs a real engine instance behind [_native]; a fake
@@ -768,6 +1006,8 @@ class ServerRunner {
     await _serverEvents?.cancel();
     await _wsMessages?.cancel();
     _listening = false;
+    _wakePort?.close();
+    _wakePort = null;
     _fast?.dispose();
     _fast = null;
     await _events.close();
@@ -784,26 +1024,34 @@ class ServerRunner {
     return copy;
   }
 
-  void _onHead(RawIncomingRequest head) {
+  /// [once]: the head came out of this isolate's own loop, which hands each
+  /// request over exactly once, so it cannot be a resend.
+  void _onHead(RawIncomingRequest head, {bool once = false}) {
     if (_closed) return;
     final requestId = head.requestId;
-    if (_completed.contains(requestId)) return;
     // The engine emits one head per request (a small body's chunk precedes
     // its complete head; a large body's head precedes its chunks and end
-    // marker). A second head for a live id is a stale resend: ignore it.
-    if (_pending.containsKey(requestId)) return;
+    // marker). A second head for a live or finished id is a stale resend:
+    // ignore it.
+    if (!once &&
+        (_completed.contains(requestId) || _pending.containsKey(requestId))) {
+      return;
+    }
     final pending = _pending[requestId] = _Pending(head);
-    final early = _early.remove(requestId);
+    // The early tables hold something only when a chunk beat its head.
+    final early = _early.isEmpty ? null : _early.remove(requestId);
     if (early != null) {
       for (final bytes in early) {
         pending.body.add(bytes);
       }
     }
-    final earlyError = _earlyErrors.remove(requestId);
+    final earlyError = _earlyErrors.isEmpty
+        ? null
+        : _earlyErrors.remove(requestId);
     if (earlyError != null) pending.error = earlyError;
     if (!head.hasBody ||
         head.bodyComplete ||
-        _earlyComplete.remove(requestId)) {
+        (_earlyComplete.isNotEmpty && _earlyComplete.remove(requestId))) {
       pending.complete = true;
       _dispatch(pending);
     } else if (_entryFor(head)?.streamBody ?? false) {
@@ -952,7 +1200,7 @@ class ServerRunner {
   void _dispatch(_Pending pending) {
     if (pending.dispatched) return;
     pending.dispatched = true;
-    pending.startedUs = _clock.elapsedMicroseconds;
+    pending.startedUs = _batchUs >= 0 ? _batchUs : _clock.elapsedMicroseconds;
     final head = pending.head;
     if (pending.error != null) {
       // The engine already answered directly (413, truncated body) and
@@ -1056,28 +1304,40 @@ class ServerRunner {
     // replaced by a 500 and reported, never sent. One place covers the
     // one-shot, stream and file answer paths. copyWith keeps the body.
     final serverHeader = _serverHeader;
-    final headers = <String, String>{'x-server': ?serverHeader};
-    for (final e in response.headers.entries) {
-      final name = e.key.toLowerCase();
-      if (_engineOwnedHeaders.contains(name) || name.startsWith('proxy-')) {
-        continue;
+    final source = response.headers;
+    // Most answers of a server carry the very same header strings (one
+    // handler, one content type): that set was normalized and checked on the
+    // previous answer, and identical strings need no second look.
+    var headers = _checkedFor(source, serverHeader);
+    if (headers == null) {
+      final built = <String, String>{'x-server': ?serverHeader};
+      var accepted = true;
+      for (final e in source.entries) {
+        final name = e.key.toLowerCase();
+        if (_engineOwnedHeaders.contains(name) || name.startsWith('proxy-')) {
+          continue;
+        }
+        if (!_isToken(name) || !_isSafeHeaderValue(e.value)) {
+          _events.add(
+            ServerEvent(
+              kind: ServerEventKind.handlerError,
+              requestId: requestId,
+              message:
+                  'response header rejected: "${e.key}" (invalid name or '
+                  'control byte in value)',
+            ),
+          );
+          response = _genericError;
+          built.clear();
+          if (serverHeader != null) built['x-server'] = serverHeader;
+          accepted = false;
+          break;
+        }
+        built[name] = e.value;
       }
-      if (!_isToken(name) || !_isSafeHeaderValue(e.value)) {
-        _events.add(
-          ServerEvent(
-            kind: ServerEventKind.handlerError,
-            requestId: requestId,
-            message:
-                'response header rejected: "${e.key}" (invalid name or '
-                'control byte in value)',
-          ),
-        );
-        response = _genericError;
-        headers.clear();
-        if (serverHeader != null) headers['x-server'] = serverHeader;
-        break;
-      }
-      headers[name] = e.value;
+      headers = accepted
+          ? _rememberChecked(source, serverHeader, built)
+          : built;
     }
     // Cookies ride a separate field and build their own header lines, so
     // they get the same gate: a CR/LF, `;` or control byte in a value would
@@ -1093,8 +1353,7 @@ class ServerRunner {
         ),
       );
       response = _genericError;
-      headers.clear();
-      if (serverHeader != null) headers['x-server'] = serverHeader;
+      headers = <String, String>{'x-server': ?serverHeader};
       break;
     }
     response = response.copyWith(headers: headers);
@@ -1102,8 +1361,8 @@ class ServerRunner {
     // Dispatch-to-answer time, emitted as `Server-Timing`. Computed once here
     // (the pending entry is still live) and reused by whichever answer path
     // runs. -1 when timing is off or the request is already gone.
-    final pending = _pending[requestId];
-    final timingUs = (_responseTiming && pending != null)
+    final pending = _responseTiming ? _pending[requestId] : null;
+    final timingUs = pending != null
         ? _clock.elapsedMicroseconds - pending.startedUs
         : -1;
     if (response.bodyStream != null) {
@@ -1118,6 +1377,52 @@ class ServerRunner {
   }
 
   /// RFC 9110 §7.6.1 hop-by-hop and framing fields: the engine's to set.
+  /// [_deliver]'s last accepted header set: the strings it was given (key,
+  /// value, key, value…), the server header at the time, and the checked map
+  /// made from them.
+  final List<String> _checkedIn = [];
+  String? _checkedServer;
+  Map<String, String>? _checkedOut;
+
+  /// The checked map for [source] when it holds exactly the strings of the
+  /// last accepted set (compared by identity: strings are immutable).
+  Map<String, String>? _checkedFor(
+    Map<String, String> source,
+    String? serverHeader,
+  ) {
+    final out = _checkedOut;
+    if (out == null ||
+        !identical(serverHeader, _checkedServer) ||
+        _checkedIn.length != 2 * source.length) {
+      return null;
+    }
+    var i = 0;
+    for (final e in source.entries) {
+      if (!identical(e.key, _checkedIn[i]) ||
+          !identical(e.value, _checkedIn[i + 1])) {
+        return null;
+      }
+      i += 2;
+    }
+    return out;
+  }
+
+  Map<String, String> _rememberChecked(
+    Map<String, String> source,
+    String? serverHeader,
+    Map<String, String> checked,
+  ) {
+    _checkedIn.clear();
+    for (final e in source.entries) {
+      _checkedIn
+        ..add(e.key)
+        ..add(e.value);
+    }
+    _checkedServer = serverHeader;
+    // Handed out again for later answers: nobody may change it.
+    return _checkedOut = Map.unmodifiable(checked);
+  }
+
   static const _engineOwnedHeaders = {
     'content-length',
     'connection',
@@ -1456,7 +1761,6 @@ class ServerRunner {
     session.maxInbound = _wsMaxBufferBytes;
     _wsSessions[connectionId] = session;
     _wsOpened.add(connectionId);
-    if (_wsOpened.length > 1024) _wsOpened.remove(_wsOpened.first);
     if (identical(gate, _identity)) {
       _runWs(connectionId, session, handler);
       return;

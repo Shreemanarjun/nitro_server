@@ -14,11 +14,14 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
 
 #include <algorithm>
+#include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +42,10 @@
 #endif
 
 namespace nitroserver {
+
+thread_local int UvReactor::tlsCallerLoop = -1;
+thread_local UvReactor::Loop* UvReactor::tlsPolling = nullptr;
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -222,17 +229,9 @@ const std::string& uvDateHeader() {
 // caller headers ride ahead — minus anything the engine owns, and minus any
 // field whose name is not a token or whose value carries a control byte (the
 // Dart runner already refuses those with a 500; this is the last line).
-std::string uvBuildHead(int64_t status, const std::vector<Header>& headers,
-                      int64_t contentLength, bool keepAlive,
-                      int64_t keepAliveSecs) {
-  std::string out;
-  out.reserve(192);
-  out.append("HTTP/1.1 ");
-  out.append(std::to_string(status));
-  out.push_back(' ');
-  out.append(reasonPhrase(status));
-  out.append("\r\n");
-  out.append(uvDateHeader());
+// The caller's header lines: minus anything the engine owns, and minus any
+// field whose name is not a token or whose value carries a control byte.
+void uvAppendHeaderLines(std::string& out, const std::vector<Header>& headers) {
   for (const auto& h : headers) {
     if (uvIsEngineOwnedHeader(h.name)) continue;
     if (!uvIsToken(h.name) || !uvIsSafeValue(h.value)) continue;
@@ -240,6 +239,28 @@ std::string uvBuildHead(int64_t status, const std::vector<Header>& headers,
     out.append(": ");
     out.append(h.value);
     out.append("\r\n");
+  }
+}
+
+// [lines], when given, is uvAppendHeaderLines(headers) built earlier.
+void uvAppendHead(std::string& out, int64_t status,
+                  const std::vector<Header>& headers, int64_t contentLength,
+                  bool keepAlive, int64_t keepAliveSecs,
+                  const std::string* lines = nullptr) {
+  if (status == 200) {
+    out.append("HTTP/1.1 200 OK\r\n");
+  } else {
+    out.append("HTTP/1.1 ");
+    out.append(std::to_string(status));
+    out.push_back(' ');
+    out.append(reasonPhrase(status));
+    out.append("\r\n");
+  }
+  out.append(uvDateHeader());
+  if (lines) {
+    out.append(*lines);
+  } else {
+    uvAppendHeaderLines(out, headers);
   }
   // RFC 9110 §8.6: no Content-Length on 1xx / 204 (and none needed on 304, a
   // body-less answer whose length describes the entity, not this message).
@@ -259,6 +280,14 @@ std::string uvBuildHead(int64_t status, const std::vector<Header>& headers,
   } else {
     out.append("Connection: close\r\n\r\n");
   }
+}
+
+std::string uvBuildHead(int64_t status, const std::vector<Header>& headers,
+                      int64_t contentLength, bool keepAlive,
+                      int64_t keepAliveSecs) {
+  std::string out;
+  out.reserve(192);
+  uvAppendHead(out, status, headers, contentLength, keepAlive, keepAliveSecs);
   return out;
 }
 
@@ -501,12 +530,11 @@ struct UvReactor::Conn {
   std::string buf;   // accumulated request bytes
   bool busy = false;  // a request is awaiting its answer (ordered per conn)
   bool closing = false;
-#ifdef NITRO_SERVER_HTTP2
-  // lingerClose: FIN sent, discarding reads until the peer's EOF.
+  // Lingering close: FIN sent (or about to be), discarding reads until the
+  // peer's EOF. The sweep closes a peer that never sends it.
   bool lingering = false;
   std::chrono::steady_clock::time_point lingerSince;
   uv_shutdown_t shutdownReq{};
-#endif
   bool counted = false;    // admitted: liveConns_ (+ per-IP) incremented for it
   std::string peerIp;      // remote IP, for the per-IP cap (empty = not counted)
   std::string clientIp;    // remote IP, always set, reported to handlers
@@ -646,11 +674,21 @@ void UvReactor::addEmitter(Emitter* e) {
 }
 
 bool UvReactor::removeEmitter(Emitter* e) {
-  std::lock_guard<std::mutex> lk(emitterMutex_);
-  const size_t before = emitters_.size();
-  emitters_.erase(std::remove(emitters_.begin(), emitters_.end(), e),
-                  emitters_.end());
-  return emitters_.size() != before;
+  bool removed;
+  {
+    std::lock_guard<std::mutex> lk(emitterMutex_);
+    const size_t before = emitters_.size();
+    emitters_.erase(std::remove(emitters_.begin(), emitters_.end(), e),
+                    emitters_.end());
+    removed = emitters_.size() != before;
+    claimers_.erase(std::remove(claimers_.begin(), claimers_.end(), e),
+                    claimers_.end());
+  }
+  // Isolate-driven I/O: the loop this isolate ran has nobody left to run it.
+  // Outside emitterMutex_: closing emits events, which takes that lock.
+  for (auto& lp : loops_)
+    if (lp->inlineMode && lp->inlineEmitter.load() == e) closeLoop(lp.get());
+  return removed;
 }
 
 size_t UvReactor::emitterCountForTesting() {
@@ -674,6 +712,340 @@ Emitter* UvReactor::nextEmitter() {
   // keeps the live sink; when every emitter is current (w == size, the common
   // case) this is identical to round-robining the whole list.
   return emitters_[emitters_.size() - w + (i % w)];
+}
+
+// What an isolate-driven loop's connections emit to. Heads and body chunks
+// are appended to the loop's batch as flat little-endian records, which the
+// isolate reads right after the poll that produced them: no message, no port,
+// and the order they arrived in. WebSocket messages and events keep the
+// isolate's own emitter.
+//
+//   head   u8 1, u8 method, u8 flags (1 hasBody, 2 bodyComplete), u8 0,
+//          i64 requestId, i64 contentLength, then strings as u32 length +
+//          bytes: customMethod, path, query, headers (`name\0value` pairs
+//          joined by `\0`), routePattern, clientIp; u32 count + that many
+//          (name, value) route params.
+//   data   u8 2, 3 x u8 0, i64 requestId, u32 n, n bytes
+//   end    u8 3, 3 x u8 0, i64 requestId
+//   error  u8 4, 3 x u8 0, i64 requestId, i32 errorKind, u32 n, n bytes
+class UvReactor::LoopSink final : public Emitter {
+ public:
+  LoopSink(Loop* lp, Emitter* isolate) : lp_(lp), isolate_(isolate) {}
+
+  void emitHead(int64_t requestId, Method method,
+                const std::string& customMethod, const std::string& path,
+                const std::string& query, const std::vector<Header>& headers,
+                int64_t contentLength, bool hasBody, bool bodyComplete,
+                const std::string& routePattern,
+                const std::vector<RouteParam>& params,
+                const std::string& clientIp) override {
+    if (lp_->stopping) return;  // closing: nobody reads the batch any more
+    lp_->batchHeads++;
+    // One resize, then plain copies: a head is some twenty fields.
+    size_t packed = 0;
+    for (const auto& h : headers) packed += h.name.size() + h.value.size() + 2;
+    if (packed != 0) packed--;  // no separator after the last value
+    size_t need = 20 + 4 * 7 + customMethod.size() + path.size() +
+                  query.size() + packed + routePattern.size() +
+                  clientIp.size();
+    for (const auto& p : params) need += 8 + p.name.size() + p.value.size();
+    std::string& b = lp_->batch;
+    const size_t at = b.size();
+    b.resize(at + need);
+    char* out = &b[at];
+    const auto bytes = [&out](const void* from, size_t n) {
+      if (n != 0) std::memcpy(out, from, n);
+      out += n;
+    };
+    const auto u32 = [&bytes](uint32_t v) { bytes(&v, sizeof v); };
+    const auto str = [&](const std::string& text) {
+      u32((uint32_t)text.size());
+      bytes(text.data(), text.size());
+    };
+    const char tag[4] = {1, (char)method,
+                         (char)((hasBody ? 1 : 0) | (bodyComplete ? 2 : 0)), 0};
+    bytes(tag, 4);
+    bytes(&requestId, 8);
+    bytes(&contentLength, 8);
+    str(customMethod);
+    str(path);
+    str(query);
+    u32((uint32_t)packed);
+    bool first = true;
+    for (const auto& h : headers) {
+      if (!first) *out++ = '\0';
+      first = false;
+      bytes(h.name.data(), h.name.size());
+      *out++ = '\0';
+      bytes(h.value.data(), h.value.size());
+    }
+    str(routePattern);
+    str(clientIp);
+    u32((uint32_t)params.size());
+    for (const auto& p : params) {
+      str(p.name);
+      str(p.value);
+    }
+    assert(out == b.data() + b.size());
+  }
+
+  void emitBodyData(int64_t requestId, uint8_t* payload, size_t n) override {
+    if (lp_->stopping) return;
+    std::string& b = lp_->batch;
+    const char tag[4] = {2, 0, 0, 0};
+    b.append(tag, 4);
+    putI64(b, requestId);
+    putU32(b, (uint32_t)n);
+    b.append((const char*)payload, n);
+  }
+
+  void emitBodyEnd(int64_t requestId) override {
+    if (lp_->stopping) return;
+    const char tag[4] = {3, 0, 0, 0};
+    lp_->batch.append(tag, 4);
+    putI64(lp_->batch, requestId);
+  }
+
+  void emitBodyError(int64_t requestId, uint8_t* payload, size_t n,
+                     ErrorKind kind) override {
+    if (lp_->stopping) return;
+    std::string& b = lp_->batch;
+    const char tag[4] = {4, 0, 0, 0};
+    b.append(tag, 4);
+    putI64(b, requestId);
+    putU32(b, (uint32_t)kind);
+    putU32(b, (uint32_t)n);
+    b.append((const char*)payload, n);
+  }
+
+  void emitWsMessage(int64_t connectionId, uint8_t* payload, size_t n,
+                     int opcode, int code) override {
+    isolate_->emitWsMessage(connectionId, payload, n, opcode, code);
+  }
+
+  void emitEvent(ServerEventKind kind, int64_t requestId,
+                 const std::string& message) override {
+    isolate_->emitEvent(kind, requestId, message);
+  }
+
+  void emitWake() override { isolate_->emitWake(); }
+
+ private:
+  static void putU32(std::string& b, uint32_t v) {
+    b.append((const char*)&v, sizeof v);
+  }
+  static void putI64(std::string& b, int64_t v) {
+    b.append((const char*)&v, sizeof v);
+  }
+  Loop* lp_;
+  Emitter* isolate_;
+};
+
+Emitter* UvReactor::emitterFor(Loop* lp) {
+  if (lp->sink) return lp->sink.get();
+  return nextEmitter();
+}
+
+const uint8_t* UvReactor::batchData(int idx) const {
+  if (idx < 0 || (size_t)idx >= loops_.size()) return nullptr;
+  return (const uint8_t*)loops_[(size_t)idx]->batch.data();
+}
+
+size_t UvReactor::batchLength(int idx) const {
+  if (idx < 0 || (size_t)idx >= loops_.size()) return 0;
+  return loops_[(size_t)idx]->batch.size();
+}
+
+// ── Isolate-driven I/O ─────────────────────────────────────────────────────
+
+int UvReactor::claimLoop(Emitter* e) {
+  if (!running_.load()) {  // start() deals the loops out, one per claimer
+    std::lock_guard<std::mutex> lk(emitterMutex_);
+    if (std::find(claimers_.begin(), claimers_.end(), e) == claimers_.end())
+      claimers_.push_back(e);
+    return -2;
+  }
+  for (auto& lp : loops_) {
+    if (!lp->inlineMode) return -1;
+    std::lock_guard<std::mutex> lk(lp->runMutex);
+    if (lp->closed || lp->inlineEmitter.load() != nullptr) continue;
+    lp->sink = std::make_unique<LoopSink>(lp.get(), e);
+    lp->inlineEmitter.store(e, std::memory_order_release);
+    return lp->index;
+  }
+  return -1;
+}
+
+int UvReactor::loopOf(Emitter* e) {
+  for (auto& lp : loops_)
+    if (lp->inlineMode && lp->inlineEmitter.load() == e) return lp->index;
+  return -1;
+}
+
+int64_t UvReactor::pollLoop(int idx) {
+  if (idx < 0 || (size_t)idx >= loops_.size()) return -1;
+  Loop* lp = loops_[(size_t)idx].get();
+  if (!lp->inlineMode) return -1;  // that loop has a thread of its own
+  std::lock_guard<std::mutex> lk(lp->runMutex);
+  if (lp->closed) return -1;
+  lp->armed.store(false, std::memory_order_release);  // this thread watches now
+  lp->batch.clear();  // the isolate read the last one before polling again
+  lp->batchHeads = 0;
+  lp->now = Clock::now();
+  const uint64_t before = lp->activity;
+  lp->holding = false;
+  lp->pollAnswers = 0;
+  if (!lp->held.empty()) flushHeld(lp);  // the last batch's answers
+  tlsPolling = lp;
+  if (!lp->resume.empty()) {  // pipelined behind an answer, or over the cap
+    std::vector<int64_t> ids;
+    ids.swap(lp->resume);
+    for (const int64_t cid : ids) {
+      auto it = lp->conns.find(cid);
+      if (it == lp->conns.end() || it->second->closing || it->second->busy) continue;
+      lp->activity++;
+      processConn(it->second);
+    }
+  }
+  uv_run(&lp->loop, UV_RUN_NOWAIT);
+  tlsPolling = nullptr;
+  if (!lp->held.empty()) flushHeld(lp);  // what the engine answered by itself
+  const uint64_t ran = lp->activity - before;
+  if (ran != 0) {
+    // The isolate answers this batch and polls again: with more than one
+    // request in it, the answers wait for that poll and leave together.
+    lp->holding = lp->batchHeads > 1;
+    if (lp->holding && lp->wWatching.load()) pokeWaiter(lp);
+    return (int64_t)ran;
+  }
+  // Nothing ran, so nothing was queued for the backend after it was last
+  // flushed: its descriptor now tells the whole truth, and the waiter can
+  // watch it. A zero timeout means libuv still has work of its own queued.
+  const int timeout = uv_backend_timeout(&lp->loop);
+  if (timeout == 0) return 1;
+  {
+    std::lock_guard<std::mutex> wl(lp->wMutex);
+    lp->wTimeoutMs = timeout;
+    lp->armed.store(true, std::memory_order_release);
+  }
+  lp->wCv.notify_one();
+  return 0;
+}
+
+// Any thread. The caller's own loop (an isolate answering a request it was
+// handed) runs its queue here: the answer is on the socket when this returns.
+// Any other loop is woken the usual way.
+void UvReactor::kick(Loop* lp) {
+  if (lp->inlineMode && tlsCallerLoop == lp->index && tlsPolling == nullptr) {
+    std::lock_guard<std::mutex> lk(lp->runMutex);
+    if (lp->closed) return;
+    onAsync(&lp->async);
+    // The write left a completion for the loop to run. An isolate that is
+    // awake polls again by itself; one that armed the waiter must be told.
+    if (lp->armed.exchange(false, std::memory_order_acq_rel))
+      if (Emitter* e = lp->inlineEmitter.load(std::memory_order_acquire))
+        e->emitWake();
+    return;
+  }
+  uv_async_send(&lp->async);
+}
+
+// The waiter of an isolate-driven loop: sleeps until the loop's isolate goes
+// idle, then watches the loop's backend descriptor (never its events) and its
+// next timer, and wakes the isolate when either is due.
+void UvReactor::waiterMain(Loop* lp) {
+#ifndef _WIN32
+  const int backend = uv_backend_fd(&lp->loop);
+  for (;;) {
+    int timeout;
+    bool armed;
+    {
+      std::unique_lock<std::mutex> lk(lp->wMutex);
+      // An isolate that has not armed the waiter is at work. Tick meanwhile:
+      // the answers it holds for its next poll must not wait on a handler
+      // that keeps it from polling.
+      armed = lp->wCv.wait_for(lk, kHeldTick, [lp] {
+        return lp->wStop || lp->armed.load(std::memory_order_acquire);
+      });
+      if (lp->wStop) return;
+      timeout = lp->wTimeoutMs;
+    }
+    if (!armed) {
+      const int64_t since = lp->heldSinceNs.load(std::memory_order_acquire);
+      if (since != 0 && steadyNs() - since >= lp->owner->heldMaxNs_.load()) {
+        std::lock_guard<std::mutex> lk(lp->runMutex);
+        if (!lp->closed) lp->owner->flushHeld(lp);
+      }
+      continue;
+    }
+    struct pollfd fds[2] = {{backend, POLLIN, 0}, {lp->wakePipe[0], POLLIN, 0}};
+    // Only an isolate that is still idle is watched. One that went back to
+    // work by itself may be holding answers, and those need the tick above:
+    // pollLoop pokes a waiter it finds watching, and one that starts watching
+    // after that sees the isolate is no longer idle.
+    lp->wWatching.store(true);
+    if (lp->armed.load()) poll(fds, 2, timeout);
+    lp->wWatching.store(false);
+    if (fds[1].revents != 0) {  // poked: closeLoop (wStop is set) or pollLoop
+      char drop[64];
+      if (read(lp->wakePipe[0], drop, sizeof drop) < 0) { /* nothing there */ }
+      continue;
+    }
+    if (lp->armed.exchange(false, std::memory_order_acq_rel))
+      if (Emitter* e = lp->inlineEmitter.load(std::memory_order_acquire))
+        e->emitWake();
+  }
+#else
+  (void)lp;
+#endif
+}
+
+void UvReactor::pokeWaiter(Loop* lp) {
+#ifndef _WIN32
+  if (lp->wakePipe[1] < 0) return;
+  const char x = 0;
+  if (write(lp->wakePipe[1], &x, 1) < 0) { /* its poll times out instead */ }
+#else
+  (void)lp;
+#endif
+}
+
+// Any thread, not from inside the loop. Stops the waiter first (no wake may
+// reach an emitter that is going away), then closes every handle and runs the
+// loop until the close callbacks are done.
+void UvReactor::closeLoop(Loop* lp) {
+#ifndef _WIN32
+  {
+    std::lock_guard<std::mutex> lk(lp->wMutex);
+    lp->wStop = true;
+  }
+  lp->wCv.notify_one();
+  pokeWaiter(lp);
+  if (lp->waiter.joinable()) lp->waiter.join();
+  std::lock_guard<std::mutex> lk(lp->runMutex);
+  if (lp->closed) return;
+  flushHeld(lp);  // answered already, as far as the handlers know
+  {
+    std::lock_guard<std::mutex> ql(lp->qMutex);
+    lp->stopping = true;
+  }
+  onAsync(&lp->async);
+  uv_run(&lp->loop, UV_RUN_DEFAULT);
+  uv_loop_close(&lp->loop);
+  {
+    std::lock_guard<std::mutex> rl(lp->reqMutex);
+    lp->reqs.clear();
+  }
+  lp->closed = true;
+  lp->armed.store(false, std::memory_order_release);
+  lp->inlineEmitter.store(nullptr, std::memory_order_release);
+  for (int& fd : lp->wakePipe) {
+    if (fd >= 0) close(fd);
+    fd = -1;
+  }
+#else
+  (void)lp;
+#endif
 }
 
 void UvReactor::broadcastEvent(ServerEventKind kind, int64_t requestId,
@@ -808,7 +1180,7 @@ void UvReactor::respondFile(int64_t id, int64_t status,
     std::lock_guard<std::mutex> lk(lp->qMutex);
     lp->queue.push_back(std::move(p));
   }
-  uv_async_send(&lp->async);
+  kick(lp);
 }
 
 MatchResult UvReactor::match(Method m, const std::string& custom,
@@ -818,6 +1190,9 @@ MatchResult UvReactor::match(Method m, const std::string& custom,
 
 StatusResult UvReactor::start(int loops) {
   if (running_.exchange(true)) return {ErrorKind::AlreadyRunning, "running", 0};
+  // An engine can be started again under the same key (a hot restart): a
+  // drain that ended the previous run must not refuse this one's connections.
+  draining_.store(false);
 #ifdef NITRO_SERVER_TLS
   if (cfg_.tlsRequested) {
     const StatusResult r = setupTls();
@@ -825,6 +1200,18 @@ StatusResult UvReactor::start(int loops) {
       running_.store(false);
       return r;
     }
+  }
+#endif
+  loops_.clear();  // closed loops of an earlier run (isolate-driven mode keeps them)
+#ifdef _WIN32
+  const bool inlineIo = false;  // IOCP has no descriptor a waiter could watch
+#else
+  // NITRO_SERVER_IO=isolates|threads overrides the config: it runs a whole
+  // test suite, or a deployment, in one mode without touching its code.
+  bool inlineIo = cfg_.inlineIo;
+  if (const char* io = std::getenv("NITRO_SERVER_IO")) {
+    if (std::strcmp(io, "isolates") == 0) inlineIo = true;
+    if (std::strcmp(io, "threads") == 0) inlineIo = false;
   }
 #endif
   unsigned cores = std::thread::hardware_concurrency();
@@ -835,6 +1222,15 @@ StatusResult UvReactor::start(int loops) {
   // cap is one-directional.
   if (loops <= 0 && cfg_.workerThreads > 0 && (int)cfg_.workerThreads < n)
     n = (int)cfg_.workerThreads;
+  if (n > kMaxLoops) n = kMaxLoops;  // ids carry the loop above kSeqBits
+  // Isolate-driven I/O: one loop per isolate that asked for one, no spare
+  // (a loop nobody runs would strand the connections the kernel deals it).
+  std::vector<Emitter*> claimers;
+  if (inlineIo) {
+    std::lock_guard<std::mutex> lk(emitterMutex_);
+    claimers.swap(claimers_);
+    if (!claimers.empty()) n = (int)claimers.size();
+  }
   // Manual override: pin the dispatch width and disable the adaptive
   // controller (for benchmarking a fixed width). Otherwise the controller
   // starts concentrated (width 1, so its first measurement is a valid
@@ -976,6 +1372,8 @@ StatusResult UvReactor::start(int loops) {
     uv_timer_init(&lp->loop, &lp->sweep);
     uv_timer_start(&lp->sweep, &UvReactor::onSweep, 100, 100);
     lp->fd = fds[i];
+    lp->index = i;
+    lp->inlineMode = inlineIo;
     lp->server.data = lp.get();
     uv_tcp_init(&lp->loop, &lp->server);
     uv_tcp_open(&lp->server, fds[i]);
@@ -985,7 +1383,21 @@ StatusResult UvReactor::start(int loops) {
 #endif  // _WIN32
   for (auto& lp : loops_) {
     Loop* raw = lp.get();
+#ifndef _WIN32
+    if (raw->inlineMode) {  // run by the isolate that claims it (pollLoop)
+      if (pipe(raw->wakePipe) != 0) raw->wakePipe[0] = raw->wakePipe[1] = -1;
+      raw->waiter = std::thread([raw] { waiterMain(raw); });
+      continue;
+    }
+#endif
     raw->thread = std::thread([this, raw] { runLoop(raw); });
+  }
+  // Deal the loops to the isolates that claimed before start, and wake each:
+  // its first poll finds its loop (loopOf).
+  for (size_t i = 0; i < claimers.size() && i < loops_.size(); i++) {
+    loops_[i]->sink = std::make_unique<LoopSink>(loops_[i].get(), claimers[i]);
+    loops_[i]->inlineEmitter.store(claimers[i], std::memory_order_release);
+    claimers[i]->emitWake();
   }
   return {ErrorKind::None, "", boundPort_.load()};  // Dart reads the bound port
 }
@@ -993,12 +1405,13 @@ StatusResult UvReactor::start(int loops) {
 void UvReactor::runLoop(Loop* lp) { uv_run(&lp->loop, UV_RUN_DEFAULT); }
 
 void UvReactor::onConnection(uv_stream_t* server, int status) {
+  ((Loop*)server->data)->activity++;
   if (status < 0) return;
   Loop* lp = (Loop*)server->data;
   UvReactor* self = lp->owner;
   Conn* c = new Conn();
   c->lp = lp;
-  c->id = self->nextId_.fetch_add(1);
+  c->id = lp->newId();
   c->handle.data = c;
   uv_tcp_init(&lp->loop, &c->handle);
   if (uv_accept(server, (uv_stream_t*)&c->handle) != 0) {
@@ -1048,21 +1461,33 @@ void UvReactor::onConnection(uv_stream_t* server, int status) {
     // While draining, answer the accepted backlog with a clean 503 (and
     // `Connection: close`) so clients get a real response instead of a bare
     // FIN. Plain sockets only — pre-handshake TLS cannot carry a plaintext
-    // reply, so a TLS drain just closes. The write callback frees the request
-    // and closes the connection.
+    // reply, so a TLS drain just closes. The connection then lingers: its
+    // request (sent already, or still on its way) is read and dropped until
+    // the client's EOF, because closing a socket with unread bytes makes the
+    // kernel reset it and the reset can destroy the 503. The sweep caps the
+    // wait.
     if (self->draining_.load() &&
         self->sslCtx_.load(std::memory_order_acquire) == nullptr) {
       static const std::string k503 =
           "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n"
           "Content-Length: 0\r\n\r\n";
+      c->lingering = true;
+      c->lingerSince = Clock::now();
+      lp->conns[c->id] = c;
+      uv_read_start((uv_stream_t*)&c->handle, &UvReactor::allocCb,
+                    &UvReactor::readCb);
       auto* req = new uv_write_t;
       req->data = c;
       uv_buf_t b = uv_buf_init(const_cast<char*>(k503.data()), k503.size());
       const int rc = uv_write(
-          req, (uv_stream_t*)&c->handle, &b, 1, [](uv_write_t* w, int) {
+          req, (uv_stream_t*)&c->handle, &b, 1, [](uv_write_t* w, int status) {
             auto* cc = static_cast<Conn*>(w->data);
             delete w;
-            uv_close((uv_handle_t*)&cc->handle, &UvReactor::onCloseConn);
+            if (uv_is_closing((uv_handle_t*)&cc->handle)) return;  // EOF first
+            if (status != 0 ||
+                uv_shutdown(&cc->shutdownReq, (uv_stream_t*)&cc->handle,
+                            [](uv_shutdown_t*, int) {}) != 0)
+              uv_close((uv_handle_t*)&cc->handle, &UvReactor::onCloseConn);
           });
       if (rc != 0) {
         delete req;
@@ -1115,6 +1540,7 @@ void UvReactor::releaseAdmission(Conn* c) {
 
 void UvReactor::onCloseConn(uv_handle_t* h) {
   Conn* c = (Conn*)h;
+  c->lp->activity++;
   if (c->fileFd >= 0) {  // a file answer cut short by the peer
     uv_fs_t closeReq;
     uv_fs_close(nullptr, &closeReq, c->fileFd, nullptr);
@@ -1134,28 +1560,32 @@ void UvReactor::onCloseConn(uv_handle_t* h) {
     } else {
       // A connection closing with in-flight request state — a long streaming
       // response, an h2 stream, or a handler yet to answer — must not strand
-      // its reqLoc_ / h2 accumulator entries: a client that disconnects
+      // its request-table / h2 accumulator entries: a client that disconnects
       // mid-stream would otherwise leak them until the reactor is destroyed
       // (an h1 stream's id leaves reqIdInFlight once startStream opens, and an
       // h2 conn carries several stream ids, so scan by connId).
-      // ponytail: O(reqLoc_) per close; add a connId->ids index if
-      // streaming-connection churn ever makes this hot.
+      // ponytail: O(this loop's in-flight requests) per close; add a
+      // connId->ids index if streaming-connection churn ever makes this hot.
       std::vector<int64_t> dropped;
       {
-        std::lock_guard<std::mutex> lk(self->reqMutex_);
-        for (auto it = self->reqLoc_.begin(); it != self->reqLoc_.end();) {
+        Loop* lp = c->lp;
+        std::lock_guard<std::mutex> lk(lp->reqMutex);
+        for (auto it = lp->reqs.begin(); it != lp->reqs.end();) {
           if (it->second.connId == c->id) {
             dropped.push_back(it->first);
-#ifdef NITRO_SERVER_HTTP2
-            self->h2StreamAccum_.erase(it->first);
-#endif
             self->pending_.erase(it->first);  // same reaping as lookupReq
-            it = self->reqLoc_.erase(it);
+            it = lp->reqs.erase(it);
           } else {
             ++it;
           }
         }
       }
+#ifdef NITRO_SERVER_HTTP2
+      if (!dropped.empty()) {
+        std::lock_guard<std::mutex> lk(self->reqMutex_);
+        for (const int64_t rid : dropped) self->h2StreamAccum_.erase(rid);
+      }
+#endif
       // Tell the Dart runner each in-flight request's client is gone so it
       // cancels the handler's outbound stream subscription — an indefinite
       // source (an SSE `Stream.periodic`) would otherwise produce forever.
@@ -1248,13 +1678,12 @@ static int uvParseProxyHeader(const std::string& buf, std::string& ip,
 
 void UvReactor::readCb(uv_stream_t* s, ssize_t nread, const uv_buf_t* b) {
   Conn* c = (Conn*)s;
-#ifdef NITRO_SERVER_HTTP2
-  if (c->lingering) {  // finished h2 session: drop bytes, close on EOF
+  c->lp->activity++;
+  if (c->lingering) {  // answered and half-closed: drop bytes, close on EOF
     if (nread < 0 && !uv_is_closing((uv_handle_t*)s))
       uv_close((uv_handle_t*)s, &UvReactor::onCloseConn);
     return;
   }
-#endif
   if (nread < 0) {
     // A head buffered with an incomplete body at EOF is a truncated request:
     // answer 400 before closing (plaintext only; TLS just closes).
@@ -1274,7 +1703,7 @@ void UvReactor::readCb(uv_stream_t* s, ssize_t nread, const uv_buf_t* b) {
   if (nread == 0) return;
   // Progress on the wire — a body still arriving, a WebSocket frame or pong —
   // is activity: the stall/idle windows restart from here.
-  c->lastActive = Clock::now();
+  c->lastActive = nowOf(c->lp);
   c->wsPingSent = false;
   const char* data = b->base;
   size_t len = (size_t)nread;
@@ -1492,7 +1921,7 @@ int UvReactor::loopIndexOf(const Conn* c) const {
 // Loop thread: attach an Http2Session to a connection that negotiated h2 (ALPN
 // or the h2c preface). The write-sink routes outbound frames through writeRaw
 // (which encrypts when the conn is TLS); the injected id allocator pulls from
-// the reactor's shared counter and registers reqLoc_ with isH2 so a Dart
+// its loop's id sequence and registers the request with isH2 so a Dart
 // respond() routes back to this session on this loop. pump() sends the server
 // SETTINGS preface immediately. All on the loop thread — nghttp2 is never
 // touched off it (respond() hops here via onAsync).
@@ -1500,7 +1929,7 @@ void UvReactor::createH2Session(Conn* c) {
   const int loopIdx = loopIndexOf(c);
   const int64_t cid = c->id;
   const int64_t cap = cfg_.maxBodyBytes;
-  Emitter* em = nextEmitter();
+  Emitter* em = emitterFor(c->lp);
   c->h2 = std::make_unique<Http2Session>(
       em, router_,
       [this, c](const uint8_t* d, size_t n) {
@@ -1508,9 +1937,10 @@ void UvReactor::createH2Session(Conn* c) {
       },
       c->clientIp, cap,
       [this, cid, loopIdx]() -> int64_t {
-        const int64_t id = nextId_.fetch_add(1);
-        std::lock_guard<std::mutex> lk(reqMutex_);
-        reqLoc_[id] = ReqLoc{loopIdx, cid, false, false, true};
+        Loop* lp = loops_[(size_t)loopIdx].get();
+        const int64_t id = lp->newId();
+        std::lock_guard<std::mutex> lk(lp->reqMutex);
+        lp->reqs[id] = ReqLoc{loopIdx, cid, false, false, true};
         return id;
       },
       cfg_.defaultTimeoutMs, [this]() { return !overInFlightBudget(); },
@@ -1546,11 +1976,14 @@ bool UvReactor::feedH2(Conn* c) {
   return !fatal;
 }
 
-// Loop thread: close a finished h2 session gracefully. FIN goes out after the
-// queued writes (the final GOAWAY); what the peer still sends is discarded
-// until its EOF. Closing with unread bytes makes the kernel answer RST, which
-// can destroy the GOAWAY before the peer reads it (h2spec "connection reset
-// by peer"). The sweep closes a peer that never sends EOF.
+#endif  // NITRO_SERVER_HTTP2
+
+// Loop thread: close a connection gracefully once its last answer is queued
+// (a finished h2 session's GOAWAY, the 503 of a drain). FIN goes out after the
+// queued writes; what the peer still sends is discarded until its EOF. Closing
+// with unread bytes makes the kernel answer RST, which can destroy that last
+// answer before the peer reads it ("connection reset by peer"). The sweep
+// closes a peer that never sends EOF.
 void UvReactor::lingerClose(Conn* c) {
   c->closing = true;
   if (uv_is_closing((uv_handle_t*)&c->handle)) return;
@@ -1560,7 +1993,6 @@ void UvReactor::lingerClose(Conn* c) {
                   [](uv_shutdown_t*, int) {}) != 0)
     uv_close((uv_handle_t*)&c->handle, &UvReactor::onCloseConn);
 }
-#endif  // NITRO_SERVER_HTTP2
 
 // Loop thread: dispatch complete buffered requests until one is in flight.
 void UvReactor::processConn(Conn* c) {
@@ -1589,6 +2021,13 @@ void UvReactor::processConn(Conn* c) {
     }
   }
 #endif
+  // An isolate is handed at most kBatchHeads requests per poll: what else
+  // was read stays in its connection's buffer for the next poll.
+  if (tlsPolling == c->lp && c->lp->batchHeads >= kBatchHeads && !c->busy &&
+      !c->closing) {
+    c->lp->resume.push_back(c->id);
+    return;
+  }
   while (!c->busy && !c->closing) {
     const size_t headEnd = c->buf.find("\r\n\r\n");
     if (headEnd == std::string::npos) {
@@ -1606,7 +2045,9 @@ void UvReactor::processConn(Conn* c) {
       return;
     }
     c->headPending = false;
-    ParsedHead head = parseRequestHead(c->buf, headEnd);
+    // One head per loop, refilled in place: its strings keep their storage.
+    ParsedHead& head = c->lp->head;
+    parseRequestHeadInto(c->buf, headEnd, head);
     if (!head.ok) {
       writeAnswer(c, uvBuildHead(head.badVersion ? 505 : 400, {}, 0, false, 0),
                   false, true);
@@ -1663,7 +2104,7 @@ void UvReactor::processConn(Conn* c) {
     if (clen > 0 || chunked) {
       if (m.matched && m.route->streamBody &&
           !(m.route->maxBodyBytes >= 0 && clen > m.route->maxBodyBytes)) {
-        const int64_t reqId = nextId_.fetch_add(1);
+        const int64_t reqId = c->lp->newId();
         int loopIdx = 0;
         for (size_t i = 0; i < loops_.size(); i++)
           if (loops_[i].get() == c->lp) { loopIdx = (int)i; break; }
@@ -1678,8 +2119,8 @@ void UvReactor::processConn(Conn* c) {
                         (cfg_.maxRequestsPerConn <= 0 ||
                          c->served + 1 < cfg_.maxRequestsPerConn);
         {
-          std::lock_guard<std::mutex> lk(reqMutex_);
-          reqLoc_[reqId] = {loopIdx, c->id, head.method == Method::Head, ka};
+          std::lock_guard<std::mutex> lk(c->lp->reqMutex);
+          c->lp->reqs[reqId] = {loopIdx, c->id, head.method == Method::Head, ka};
         }
         c->busy = true;
         c->reqIdInFlight = reqId;
@@ -1689,7 +2130,7 @@ void UvReactor::processConn(Conn* c) {
           c->reqDeadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
           c->hasDeadline = true;
         }
-        Emitter* em = nextEmitter();
+        Emitter* em = emitterFor(c->lp);
         if (em)
           em->emitHead(reqId, head.method, head.customMethod, path, query,
                        head.headers, clen, /*hasBody=*/true,
@@ -1748,7 +2189,7 @@ void UvReactor::processConn(Conn* c) {
     const int64_t kaSecs = keepAliveHeaderSecs();
     c->buf.erase(0, reqEnd);  // consume this request
     c->bodyPending = false;
-    c->lastActive = Clock::now();
+    c->lastActive = nowOf(c->lp);
 
     const bool wsUpgrade = uvIsWebSocketUpgrade(head);
     if (!m.matched) {
@@ -1813,13 +2254,13 @@ void UvReactor::processConn(Conn* c) {
       continue;
     }
     // Handler route: dispatch to Dart, one in flight, answered via respond().
-    const int64_t reqId = nextId_.fetch_add(1);
-    int loopIdx = 0;
-    for (size_t i = 0; i < loops_.size(); i++)
-      if (loops_[i].get() == c->lp) { loopIdx = (int)i; break; }
+    const int64_t reqId = c->lp->newId();
+    const int loopIdx = c->lp->index;
     {
-      std::lock_guard<std::mutex> lk(reqMutex_);
-      reqLoc_[reqId] = {loopIdx, c->id, head.method == Method::Head, keepAlive};
+      ReqLoc loc{loopIdx, c->id, head.method == Method::Head, keepAlive};
+      loc.hasPayload = clen > 0;
+      std::lock_guard<std::mutex> lk(c->lp->reqMutex);
+      c->lp->reqs[reqId] = loc;
     }
     c->busy = true;
     c->reqIdInFlight = reqId;
@@ -1831,7 +2272,7 @@ void UvReactor::processConn(Conn* c) {
         c->hasDeadline = true;
       }
     }
-    if (Emitter* em = nextEmitter()) {
+    if (Emitter* em = emitterFor(c->lp)) {
       const bool hasBody = clen > 0;
       // Head first (bodyComplete=false when a body follows), then the body as
       // one chunk, then the end marker — the runner accumulates until end,
@@ -1857,6 +2298,24 @@ void UvReactor::processConn(Conn* c) {
 // Loop thread: write bytes; when it lands, resume/close only if `finish`.
 void UvReactor::writeAnswer(Conn* c, std::string bytes, bool keepAlive,
                             bool finish) {
+  Loop* lp = c->lp;
+  // Inside a busy poll, a small whole answer joins the ones leaving after it.
+  if (finish && tlsPolling == lp && bytes.size() <= kHeldAnswerMax &&
+      !c->closing && !c->ws && c->writePending == 0 && c->fileFd < 0
+#ifdef NITRO_SERVER_TLS
+      && !c->ssl
+#endif
+      && lp->pollAnswers++ >= kHoldAfter) {
+    const size_t off = lp->heldBytes.size();
+    lp->heldBytes.append(bytes);
+    holdAnswer(c, off, keepAlive);
+    return;
+  }
+  queueAnswer(c, std::move(bytes), keepAlive, finish);
+}
+
+void UvReactor::queueAnswer(Conn* c, std::string bytes, bool keepAlive,
+                             bool finish) {
   c->busy = true;
   // The route timeout bounds time-to-first-byte only (see ResponseContext docs):
   // once any answer byte is on the way — a full response, or a streamed head —
@@ -1933,6 +2392,7 @@ void UvReactor::writeRaw(Conn* c, std::string bytes) {
 void UvReactor::onWrite(uv_write_t* req, int status) {
   auto* ctx = (WriteCtx*)req->data;
   Conn* c = ctx->c;
+  c->lp->activity++;
   const bool keepAlive = ctx->keepAlive;
   const bool finish = ctx->finish;
   c->writePending -= (int64_t)ctx->payload->size();
@@ -1953,12 +2413,16 @@ void UvReactor::onWrite(uv_write_t* req, int status) {
     if (c->fileFd >= 0 && c->writePending == 0) c->lp->owner->continueFileSend(c);
     return;  // a chunked stream continues; stay busy for the rest
   }
+  c->lp->owner->finishRequest(c, keepAlive, /*parseNow=*/true);
+}
+
+void UvReactor::finishRequest(Conn* c, bool keepAlive, bool parseNow) {
   c->served++;
   c->hasDeadline = false;
   c->responseStarted = false;
   c->reqIdInFlight = -1;
   c->continueSent = false;
-  c->lastActive = Clock::now();
+  c->lastActive = nowOf(c->lp);
   if (!keepAlive || c->closing) {
     c->closing = true;
     if (!uv_is_closing((uv_handle_t*)&c->handle))
@@ -1966,22 +2430,165 @@ void UvReactor::onWrite(uv_write_t* req, int status) {
     return;
   }
   c->busy = false;
-  c->lp->owner->processConn(c);  // any pipelined request buffered already
+  if (parseNow) {
+    processConn(c);  // any pipelined request buffered already
+  } else if (!c->buf.empty()) {
+    c->lp->resume.push_back(c->id);  // parsed by the next pollLoop
+  }
+}
+
+std::string UvReactor::headerLines(const std::vector<Header>& headers) {
+  std::string out;
+  uvAppendHeaderLines(out, headers);
+  return out;
+}
+
+bool UvReactor::answerNow(Loop* lp, const ReqLoc& loc, int64_t status,
+                          const std::vector<Header>& headers,
+                          const uint8_t* body, size_t bodyLen, bool sendBody,
+                          const std::string* headerLines) {
+  auto it = lp->conns.find(loc.connId);
+  if (it == lp->conns.end()) return true;  // closed before the answer landed
+  Conn* c = it->second;
+  if (c->closing) return true;
+#ifdef NITRO_SERVER_TLS
+  if (c->ssl) return false;
+#endif
+  if (c->writePending != 0 || c->fileFd >= 0) return false;  // keep the order
+  // A small body rides in the head's buffer: one plain write, no vector.
+  const bool joined = sendBody && bodyLen <= 4096;
+  const bool hold = lp->holding && (joined || !sendBody);
+  std::string& head = hold ? lp->heldBytes : lp->scratch;
+  if (!hold) head.clear();
+  const size_t off = head.size();
+  uvAppendHead(head, status, headers, (int64_t)bodyLen, loc.keepAlive,
+               keepAliveHeaderSecs(), headerLines);
+  if (joined) head.append((const char*)body, bodyLen);
+  if (hold) {
+    holdAnswer(c, off, loc.keepAlive);
+    return true;
+  }
+  uv_buf_t bufs[2];
+  bufs[0] = uv_buf_init(const_cast<char*>(head.data()), (unsigned)head.size());
+  unsigned count = 1;
+  if (sendBody && !joined) {
+    bufs[1] = uv_buf_init(const_cast<char*>((const char*)body), (unsigned)bodyLen);
+    count = 2;
+  }
+  c->hasDeadline = false;
+  writeNow(c, bufs, count, loc.keepAlive);
+  return true;
+}
+
+void UvReactor::writeNow(Conn* c, const uv_buf_t* bufs, unsigned count,
+                         bool keepAlive) {
+  size_t total = 0;
+  for (unsigned i = 0; i < count; i++) total += bufs[i].len;
+  c->lastWriteAt = nowOf(c->lp);
+  const int wrote = sendNow(c, bufs, count);
+  if (wrote >= 0 && (size_t)wrote == total) {
+    finishRequest(c, keepAlive, /*parseNow=*/false);
+    return;
+  }
+  if (wrote < 0 && wrote != UV_EAGAIN) {  // the peer is gone
+    c->closing = true;
+    if (!uv_is_closing((uv_handle_t*)&c->handle))
+      uv_close((uv_handle_t*)&c->handle, &UvReactor::onCloseConn);
+    return;
+  }
+  // The socket took a part (or nothing yet): the rest goes through the queue.
+  size_t skip = wrote > 0 ? (size_t)wrote : 0;
+  std::string rest;
+  rest.reserve(total - skip);
+  for (unsigned i = 0; i < count; i++) {
+    if (skip >= bufs[i].len) {
+      skip -= bufs[i].len;
+      continue;
+    }
+    rest.append(bufs[i].base + skip, bufs[i].len - skip);
+    skip = 0;
+  }
+  queueAnswer(c, std::move(rest), keepAlive, /*finish=*/true);
+}
+
+// One buffer goes out with send(2) on the socket itself: nothing is queued on
+// the stream (the callers checked), and send skips what write(2) does for
+// any file before it reaches the socket (0.17 against 0.11 µs per call,
+// measured). Returns what uv_try_write would.
+int UvReactor::sendNow(Conn* c, const uv_buf_t* bufs, unsigned count) {
+#ifndef _WIN32
+  uv_os_fd_t fd;
+  if (count == 1 && uv_fileno((const uv_handle_t*)&c->handle, &fd) == 0) {
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;  // libuv set SO_NOSIGPIPE on the socket
+#endif
+    ssize_t n;
+    do {
+      n = send(fd, bufs[0].base, bufs[0].len, flags);
+    } while (n < 0 && errno == EINTR);
+    if (n >= 0) return (int)n;
+    return errno == EAGAIN || errno == EWOULDBLOCK ? UV_EAGAIN
+                                                   : uv_translate_sys_error(errno);
+  }
+#endif
+  return uv_try_write((uv_stream_t*)&c->handle, bufs, count);
+}
+
+void UvReactor::holdAnswer(Conn* c, size_t off, bool keepAlive) {
+  Loop* lp = c->lp;
+  c->busy = true;
+  c->hasDeadline = false;  // answered: the route timeout no longer applies
+  if (lp->held.empty())
+    lp->heldSinceNs.store(steadyNs(), std::memory_order_release);
+  lp->held.push_back({c->id, off, lp->heldBytes.size() - off, keepAlive});
+}
+
+// Under runMutex. One answer after the other with nothing in between: a peer on this machine (a proxy, a load
+// generator) is still awake for the next one, which is what makes each write
+// cheap. Spaced by handler time, every write pays for waking its reader.
+void UvReactor::flushHeld(Loop* lp) {
+  lp->heldSinceNs.store(0, std::memory_order_release);
+  for (const Loop::Held& h : lp->held) {
+    auto it = lp->conns.find(h.connId);
+    if (it == lp->conns.end() || it->second->closing) continue;
+    const uv_buf_t buf =
+        uv_buf_init(lp->heldBytes.data() + h.off, (unsigned)h.len);
+    writeNow(it->second, &buf, 1, h.keepAlive);
+  }
+  lp->held.clear();
+  lp->heldBytes.clear();
+}
+
+UvReactor::Loop* UvReactor::reqLoopOf(int64_t id) const {
+  if (id <= 0) return nullptr;
+  const size_t idx = (size_t)(id >> kSeqBits);
+  return idx < loops_.size() ? loops_[idx].get() : nullptr;
+}
+
+void UvReactor::dropReq(int64_t id) {
+  Loop* lp = reqLoopOf(id);
+  if (!lp) return;
+  std::lock_guard<std::mutex> lk(lp->reqMutex);
+  lp->reqs.erase(id);
 }
 
 bool UvReactor::lookupReq(int64_t id, ReqLoc& out, bool erase) {
-  std::lock_guard<std::mutex> lk(reqMutex_);
-  auto it = reqLoc_.find(id);
-  if (it == reqLoc_.end()) return false;
+  Loop* lp = reqLoopOf(id);
+  if (!lp) return false;
+  std::lock_guard<std::mutex> lk(lp->reqMutex);
+  auto it = lp->reqs.find(id);
+  if (it == lp->reqs.end()) return false;
   out = it->second;
   if (erase) {
-    reqLoc_.erase(it);
+    lp->reqs.erase(it);
     // The request is over for the engine: orphan its payload log so it is
     // reaped the moment Dart's acks catch up (or now, if they already have).
     // Without this every request that carried a body left its log behind —
     // ~100 bytes per POST, forever (the nightly soak caught it as linear RSS
-    // growth).
-    pending_.erase(id);
+    // growth). A request without a body never had one.
+    if (out.hasPayload) pending_.erase(id);
   }
   return true;
 }
@@ -1992,13 +2599,13 @@ void UvReactor::pushWrite(const ReqLoc& loc, std::string bytes, bool finish) {
     std::lock_guard<std::mutex> lk(lp->qMutex);
     lp->queue.push_back({loc.connId, std::move(bytes), loc.keepAlive, finish});
   }
-  uv_async_send(&lp->async);
+  kick(lp);
 }
 
 // Any thread: build the whole answer and hand it to the connection's loop.
 void UvReactor::respond(int64_t id, int64_t status,
                         const std::vector<Header>& headers, const uint8_t* body,
-                        size_t bodyLen) {
+                        size_t bodyLen, const std::string* headerLines) {
   // After stop() the loops are torn down, so a late answer from Dart must be a
   // no-op. The higher layer stops dispatching before shutdown; this guard
   // hardens the narrow stop()-vs-respond() window (a late uv_async_send on a
@@ -2021,18 +2628,39 @@ void UvReactor::respond(int64_t id, int64_t status,
       std::lock_guard<std::mutex> lk(lp->qMutex);
       lp->queue.push_back(std::move(p));
     }
-    uv_async_send(&lp->async);
+    kick(lp);
     return;
   }
 #endif
-  const int64_t kaSecs = keepAliveHeaderSecs();
-  std::string out = uvBuildHead(status, headers, (int64_t)bodyLen, loc.keepAlive,
-                                kaSecs);
   // RFC 9110 §6.4.1: 1xx/204/304 have no content — a handler body is dropped
   // (the head already carries no Content-Length), never spliced into the next
   // response on the connection.
   const bool bodyless = status == 204 || status == 304 || (status >= 100 && status < 200);
-  if (!loc.isHead && !bodyless && body && bodyLen) out.append((const char*)body, bodyLen);
+  const bool sendBody = !loc.isHead && !bodyless && body && bodyLen;
+  Loop* own = loops_[loc.loopIdx].get();
+  if (own->inlineMode && tlsCallerLoop == own->index && tlsPolling == nullptr) {
+    // The calling isolate runs this loop: write the answer here and now.
+    bool done = false;
+    bool poll = false;
+    {
+      std::lock_guard<std::mutex> lk(own->runMutex);
+      if (own->closed) return;
+      done = answerNow(own, loc, status, headers, body, bodyLen, sendBody,
+                       headerLines);
+      // A queued remainder or a pipelined request needs the loop to run.
+      poll = done && (!own->resume.empty() || uv_backend_timeout(&own->loop) == 0);
+    }
+    if (done) {
+      if (poll && own->armed.exchange(false, std::memory_order_acq_rel))
+        if (Emitter* e = own->inlineEmitter.load(std::memory_order_acquire))
+          e->emitWake();
+      return;
+    }
+  }
+  const int64_t kaSecs = keepAliveHeaderSecs();
+  std::string out = uvBuildHead(status, headers, (int64_t)bodyLen, loc.keepAlive,
+                                kaSecs);
+  if (sendBody) out.append((const char*)body, bodyLen);
   pushWrite(loc, std::move(out), /*finish=*/true);
 }
 
@@ -2050,10 +2678,7 @@ void UvReactor::startStream(int64_t id, int64_t status,
       // request (later sendStreamChunk calls then no-op) instead of buffering a
       // body the h2 session would only discard. Mirrors the HTTP/1.1 HEAD path,
       // and routes through onAsync like respond()'s h2 branch.
-      {
-        std::lock_guard<std::mutex> lk(reqMutex_);
-        reqLoc_.erase(id);
-      }
+      dropReq(id);
       completions_.fetch_add(1, std::memory_order_release);
       Loop* lp = loops_[loc.loopIdx].get();
       Loop::Pending p;
@@ -2066,7 +2691,7 @@ void UvReactor::startStream(int64_t id, int64_t status,
         std::lock_guard<std::mutex> lk(lp->qMutex);
         lp->queue.push_back(std::move(p));
       }
-      uv_async_send(&lp->async);
+      kick(lp);
       return;
     }
     std::lock_guard<std::mutex> lk(reqMutex_);  // buffer; flush on terminal chunk
@@ -2113,7 +2738,6 @@ void UvReactor::sendStreamChunk(int64_t id, const uint8_t* chunk, size_t n,
         p.h2Headers = {{"content-type", "text/plain; charset=utf-8"}};
         p.bytes = "response exceeded the server buffer cap";
         h2StreamAccum_.erase(it);
-        reqLoc_.erase(id);
         flush = true;
       } else {
         if (n > 0) it->second.body.append((const char*)chunk, n);
@@ -2125,11 +2749,11 @@ void UvReactor::sendStreamChunk(int64_t id, const uint8_t* chunk, size_t n,
           p.h2Headers = std::move(it->second.headers);
           p.bytes = std::move(it->second.body);
           h2StreamAccum_.erase(it);
-          reqLoc_.erase(id);
           flush = true;
         }
       }
     }
+    if (flush) dropReq(id);  // outside reqMutex_: the table has its own lock
     if (flush) {
       completions_.fetch_add(1, std::memory_order_release);
       Loop* lp = loops_[loc.loopIdx].get();
@@ -2137,7 +2761,7 @@ void UvReactor::sendStreamChunk(int64_t id, const uint8_t* chunk, size_t n,
         std::lock_guard<std::mutex> lk(lp->qMutex);
         lp->queue.push_back(std::move(p));
       }
-      uv_async_send(&lp->async);
+      kick(lp);
     }
     return;
   }
@@ -2163,6 +2787,7 @@ void UvReactor::sendStreamChunk(int64_t id, const uint8_t* chunk, size_t n,
 // When `stopping`, close every handle on this loop so uv_run returns cleanly.
 void UvReactor::onAsync(uv_async_t* async) {
   Loop* lp = (Loop*)async->data;
+  lp->activity++;
   std::vector<Loop::Pending> batch;
   bool stopping;
   {
@@ -2257,11 +2882,7 @@ void UvReactor::runDispatchController() {
   const int64_t comp = completions_.load(std::memory_order_acquire);
   const double answers = (double)(comp - ctlLastCompletions_);
   ctlLastCompletions_ = comp;
-  int64_t backlog;
-  {
-    std::lock_guard<std::mutex> lk(reqMutex_);
-    backlog = (int64_t)reqLoc_.size();
-  }
+  const int64_t backlog = inFlightRequests();
   // Read the isolate count and publish the width together under emitterMutex_ —
   // the same lock nextEmitter() holds when it reads dispatchWidth_ — so a width
   // is never paired with a different emitter count, and the publish is ordered.
@@ -2273,6 +2894,7 @@ void UvReactor::runDispatchController() {
 // Loop thread: close idle keep-alive connections and time out slow handlers.
 void UvReactor::onSweep(uv_timer_t* timer) {
   Loop* lp = (Loop*)timer->data;
+  lp->activity++;
   UvReactor* self = lp->owner;
   // The adaptive dispatch controller runs once per tick, on loop[0] only.
   if (!self->loops_.empty() && lp == self->loops_[0].get())
@@ -2298,12 +2920,10 @@ void UvReactor::onSweep(uv_timer_t* timer) {
       cfg.bodyTimeoutMs > 0 ? cfg.bodyTimeoutMs : cfg.keepAliveTimeoutMs;
   for (auto& kv : lp->conns) {
     Conn* c = kv.second;
-#ifdef NITRO_SERVER_HTTP2
-    // A lingering h2 close whose peer never sent EOF: give up after 2 s.
+    // A lingering close whose peer never sent EOF: give up after 2 s.
     if (c->lingering && now - c->lingerSince >= ms(2000) &&
         !uv_is_closing((uv_handle_t*)&c->handle))
       uv_close((uv_handle_t*)&c->handle, &UvReactor::onCloseConn);
-#endif
     if (c->closing) continue;
     // A peer that stopped reading: its write has been pending too long.
     if (c->writePending > 0 &&
@@ -2332,9 +2952,9 @@ void UvReactor::onSweep(uv_timer_t* timer) {
       // reqLoc (the answer is framed from it, off this thread): flip it so
       // the answer in flight says close.
       if (c->busy && c->reqIdInFlight >= 0) {
-        std::lock_guard<std::mutex> lk(self->reqMutex_);
-        auto it = self->reqLoc_.find(c->reqIdInFlight);
-        if (it != self->reqLoc_.end()) it->second.keepAlive = false;
+        std::lock_guard<std::mutex> lk(lp->reqMutex);
+        auto it = lp->reqs.find(c->reqIdInFlight);
+        if (it != lp->reqs.end()) it->second.keepAlive = false;
       }
     }
 #ifdef NITRO_SERVER_HTTP2
@@ -2501,8 +3121,12 @@ StatusResult UvReactor::reloadTls(const std::string& certPem,
 }
 
 int64_t UvReactor::inFlightRequests() {
-  std::lock_guard<std::mutex> lk(reqMutex_);
-  return (int64_t)reqLoc_.size();
+  int64_t total = 0;
+  for (auto& lp : loops_) {
+    std::lock_guard<std::mutex> lk(lp->reqMutex);
+    total += (int64_t)lp->reqs.size();
+  }
+  return total;
 }
 
 // A connection whose request is being answered keeps reading (a pipelined
@@ -2527,8 +3151,7 @@ bool UvReactor::overBusyBuffer(Conn* c) {
 
 bool UvReactor::overInFlightBudget() {
   if (cfg_.maxInFlightRequests <= 0) return false;
-  std::lock_guard<std::mutex> lk(reqMutex_);
-  return (int64_t)reqLoc_.size() >= cfg_.maxInFlightRequests;
+  return inFlightRequests() >= cfg_.maxInFlightRequests;
 }
 
 // ── WebSocket ────────────────────────────────────────────────────────────────
@@ -2629,7 +3252,7 @@ void UvReactor::wsHandshake(Conn* c, const ParsedHead& head,
   }
   // Session open dispatches like any request head, carrying the handshake's
   // pattern, params, query and headers. The whole session stays on this sink.
-  c->wsEmitter = nextEmitter();
+  c->wsEmitter = emitterFor(c->lp);
   if (c->wsEmitter) {
     c->wsEmitter->emitHead(c->id, head.method, head.customMethod, path, query,
                            head.headers, 0, false, true, m.route->pattern,
@@ -2774,7 +3397,7 @@ int64_t UvReactor::wsSend(int64_t connId, const uint8_t* payload, size_t n,
     lp->queue.push_back({connId, std::string(frame.begin(), frame.end()), true,
                          false});
   }
-  uv_async_send(&lp->async);
+  kick(lp);
   return 0;
 }
 
@@ -2797,7 +3420,7 @@ void UvReactor::wsClose(int64_t connId, int code) {
     lp->queue.push_back({connId, std::string(frame.begin(), frame.end()), false,
                          true});  // finish=true, keepAlive=false → close after
   }
-  uv_async_send(&lp->async);
+  kick(lp);
 }
 
 #ifdef NITRO_SERVER_TLS
@@ -3019,7 +3642,13 @@ void UvReactor::tlsOnRead(Conn* c, const char* data, size_t n) {
 
 void UvReactor::stop() {
   if (!running_.exchange(false)) return;
+  bool keepLoops = false;
   for (auto& lp : loops_) {
+    if (lp->inlineMode) {  // no loop thread: close it here, under its mutex
+      closeLoop(lp.get());
+      keepLoops = true;  // an isolate may still poll: it must find `closed`
+      continue;
+    }
     {
       std::lock_guard<std::mutex> lk(lp->qMutex);
       lp->stopping = true;
@@ -3027,10 +3656,11 @@ void UvReactor::stop() {
     uv_async_send(&lp->async);  // wakes the loop; onAsync closes handles
   }
   for (auto& lp : loops_) {
+    if (lp->inlineMode) continue;
     if (lp->thread.joinable()) lp->thread.join();
     uv_loop_close(&lp->loop);
   }
-  loops_.clear();
+  if (!keepLoops) loops_.clear();
   if (reservedPort_ != 0) {
     std::lock_guard<std::mutex> lk(boundPortsMutex());
     boundPorts().erase(reservedPort_);

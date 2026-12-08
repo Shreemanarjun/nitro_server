@@ -81,6 +81,30 @@ class TlsConfig {
   );
 }
 
+/// Which threads run a server's socket loops (see [ServerConfig.io]).
+enum ServerIo {
+  /// Whichever is faster for the server's shape, measured: [isolates] when it
+  /// runs more than one isolate, [engineThreads] when it runs one (a single
+  /// isolate serves more with the socket work on other cores). The default.
+  auto,
+
+  /// The engine's own threads, one loop per core. A request is read and
+  /// parsed there, handed to an isolate, and its answer handed back. Socket
+  /// work keeps going while a handler holds its isolate, and a single isolate
+  /// gets every core's worth of I/O.
+  engineThreads,
+
+  /// Each isolate runs the loop of its own connections on its own thread: a
+  /// request is read, handled and answered without leaving it. No hand-off
+  /// between threads, so it serves more requests per core at a much lower
+  /// tail latency, and it uses one thread per isolate. A handler that holds
+  /// its isolate also holds that isolate's sockets, so this fits servers
+  /// whose handlers are short or asynchronous, run on several isolates
+  /// ([ServerConfig.isolates] with a `setup`). Windows always uses
+  /// [engineThreads].
+  isolates,
+}
+
 /// The highest HTTP version a server negotiates (see [ServerConfig.protocol]).
 /// Each level includes the ones below it: HTTP/1.1 is always served, and a
 /// higher value *additionally* offers that version, with older clients falling
@@ -129,6 +153,7 @@ class ServerConfig {
     this.maxConnectionAge = ServerDefaults.maxConnectionAge,
     this.maxInFlightRequests = ServerDefaults.maxInFlightRequests,
     this.proxyProtocol = ServerDefaults.proxyProtocol,
+    this.io = ServerDefaults.io,
     this.streamIdleTimeout = ServerDefaults.streamIdleTimeout,
     this.streamMaxBufferBytes = ServerDefaults.streamMaxBufferBytes,
     this.maxBufferedBodyBytes = ServerDefaults.maxBufferedBodyBytes,
@@ -287,6 +312,12 @@ class ServerConfig {
   /// proxy that sends it — a direct client could otherwise name any address.
   final bool proxyProtocol;
 
+  /// Which threads run the socket loops: the engine's
+  /// ([ServerIo.engineThreads]) or the isolates' own ([ServerIo.isolates], one
+  /// loop per isolate; [workerThreads] is then unused). [ServerIo.auto], the
+  /// default, picks the isolates' own for a server with more than one isolate.
+  final ServerIo io;
+
   /// Value of the `x-server` header stamped on every response (a handler's
   /// own `x-server` wins). `null` sends no `x-server` header.
   final String? serverHeader;
@@ -389,6 +420,7 @@ class ServerConfig {
     Duration? maxConnectionAge,
     int? maxInFlightRequests,
     bool? proxyProtocol,
+    ServerIo? io,
     String? serverHeader,
     bool clearServerHeader = false,
     bool? keepAliveHeader,
@@ -423,6 +455,7 @@ class ServerConfig {
       maxConnectionAge: maxConnectionAge ?? this.maxConnectionAge,
       maxInFlightRequests: maxInFlightRequests ?? this.maxInFlightRequests,
       proxyProtocol: proxyProtocol ?? this.proxyProtocol,
+      io: io ?? this.io,
       serverHeader: clearServerHeader
           ? null
           : (serverHeader ?? this.serverHeader),
@@ -446,7 +479,8 @@ class ServerConfig {
   /// `MAX_CONNECTION_AGE_MS`, `MAX_IN_FLIGHT_REQUESTS`, `WS_MAX_BUFFER_BYTES`,
   /// `WS_COMPRESSION`, `RESPONSE_TIMING`, `EXPOSE_ERROR_DETAILS`
   /// (`true`/`false`/`1`/`0`),
-  /// `PROXY_PROTOCOL`, `HTTP_PROTOCOL` (`http1`/`http2`), and TLS as
+  /// `PROXY_PROTOCOL`, `HTTP_PROTOCOL` (`http1`/`http2`), `IO`
+  /// (`auto`/`threads`/`isolates`), and TLS as
   /// `TLS_CERT_FILE` + `TLS_KEY_FILE` or `TLS_CERT_PEM` + `TLS_KEY_PEM`, with
   /// policy `TLS_MIN_VERSION` (`1.2`/`1.3`), `TLS_CIPHERS`, `TLS_CIPHER_SUITES`
   /// and mutual TLS via `TLS_CLIENT_CA_FILE` or `TLS_CLIENT_CA_PEM`.
@@ -485,6 +519,19 @@ class ServerConfig {
         'true' || '1' || 'yes' || 'on' => true,
         'false' || '0' || 'no' || 'off' => false,
         _ => throw FormatException('$key must be a boolean, got "$v"'),
+      };
+    }
+
+    ServerIo? asIo(String key) {
+      final v = raw(key);
+      if (v == null) return null;
+      return switch (v.toLowerCase()) {
+        'auto' => ServerIo.auto,
+        'threads' || 'enginethreads' => ServerIo.engineThreads,
+        'isolates' => ServerIo.isolates,
+        _ => throw FormatException(
+          '$key must be auto/threads/isolates, got "$v"',
+        ),
       };
     }
 
@@ -570,6 +617,7 @@ class ServerConfig {
       exposeErrorDetails: asBool('EXPOSE_ERROR_DETAILS'),
       proxyProtocol: asBool('PROXY_PROTOCOL'),
       protocol: asProtocol('HTTP_PROTOCOL'),
+      io: asIo('IO'),
       tls: tls,
     );
   }

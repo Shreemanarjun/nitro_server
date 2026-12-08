@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <csignal>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -23,6 +24,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -4394,4 +4396,537 @@ TEST(UvReactorTest, StreamedAnswersLeaveNoRequestStateBehind) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   EXPECT_EQ(f.server->requestTableCountForTesting(), 0u);
   EXPECT_EQ(f.server->payloadLogCountForTesting(), 0u);
+}
+
+// ── Isolate-driven I/O (ServerConfig::inlineIo) ────────────────────────────
+// The loop has no thread: whoever claimed it runs it. Here the test thread
+// plays the isolate — it polls the loop, reads the records each poll produced
+// and answers in place — so every assertion is about one thread doing it all.
+
+namespace {
+
+struct NullEmitter : public Emitter {
+  void emitHead(int64_t, Method, const std::string&, const std::string&,
+                const std::string&, const std::vector<Header>&, int64_t, bool,
+                bool, const std::string&, const std::vector<RouteParam>&,
+                const std::string&) override {}
+  void emitBodyData(int64_t, uint8_t*, size_t) override {}
+  void emitBodyEnd(int64_t) override {}
+  void emitBodyError(int64_t, uint8_t*, size_t, ErrorKind) override {}
+  void emitWsMessage(int64_t, uint8_t*, size_t, int, int) override {}
+  void emitEvent(ServerEventKind, int64_t, const std::string&) override {}
+};
+
+struct LoopDriver final : public NullEmitter {
+  struct Head {
+    int64_t id = 0;
+    bool hasBody = false;
+    bool bodyComplete = false;
+    std::string path, query, headers, pattern, ip;
+    std::vector<std::pair<std::string, std::string>> params;
+  };
+
+  std::shared_ptr<UvReactor> server = std::make_shared<UvReactor>();
+  int loop = -1;
+  std::atomic<int> wakes{0};
+  std::vector<Head> heads;
+  std::map<int64_t, std::string> bodies;
+  std::vector<int64_t> ended;
+  std::vector<std::pair<int64_t, std::string>> errors;
+
+  ~LoopDriver() override { server->stop(); }
+
+  void emitWake() override { wakes.fetch_add(1); }
+
+  /// Claims before start, as an isolate does: start() deals it its loop.
+  int64_t start(ServerConfig cfg = {}) {
+    cfg.port = 0;
+    cfg.inlineIo = true;
+    server->configure(cfg);
+    server->addEmitter(this);
+    EXPECT_EQ(server->claimLoop(this), -2);
+    EXPECT_EQ(server->start().kind, ErrorKind::None);
+    loop = server->loopOf(this);
+    return server->boundPort();
+  }
+
+  int64_t poll() {
+    const int64_t ran = server->pollLoop(loop);
+    decode(server->batchData(loop), server->batchLength(loop));
+    return ran;
+  }
+
+  bool pollUntil(const std::function<bool()>& done, int ms = 3000) {
+    const auto end =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (!done()) {
+      if (std::chrono::steady_clock::now() > end) return false;
+      if (poll() <= 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+  }
+
+  /// Polls until the loop reports idle (its waiter is then watching it).
+  bool pollUntilIdle() {
+    for (int i = 0; i < 2000; i++)
+      if (poll() == 0) return true;
+    return false;
+  }
+
+  void respond(int64_t id, int status, const std::string& body) {
+    const UvReactor::CallerLoop own(loop);
+    server->respond(id, status, {{"Content-Type", "text/plain"}},
+                    (const uint8_t*)body.data(), body.size());
+  }
+
+  /// Reads [fd] to EOF on another thread while this one keeps the loop going.
+  std::string readAllWhilePolling(int fd) {
+    std::string out;
+    std::atomic<bool> done{false};
+    std::thread reader([&] {
+      out = readAll(fd);
+      done.store(true);
+    });
+    pollUntil([&] { return done.load(); }, 10000);
+    reader.join();
+    return out;
+  }
+
+ private:
+  static uint32_t u32(const uint8_t* p) {
+    uint32_t v;
+    std::memcpy(&v, p, sizeof v);
+    return v;
+  }
+  static int64_t i64(const uint8_t* p) {
+    int64_t v;
+    std::memcpy(&v, p, sizeof v);
+    return v;
+  }
+
+  // The record layout documented on UvReactor's LoopSink.
+  void decode(const uint8_t* p, size_t n) {
+    size_t at = 0;
+    const auto text = [&] {
+      const uint32_t len = u32(p + at);
+      std::string s((const char*)p + at + 4, len);
+      at += 4 + len;
+      return s;
+    };
+    while (at < n) {
+      const uint8_t kind = p[at];
+      const int64_t id = i64(p + at + 4);
+      if (kind == 1) {
+        Head h;
+        h.id = id;
+        h.hasBody = (p[at + 2] & 1) != 0;
+        h.bodyComplete = (p[at + 2] & 2) != 0;
+        at += 20;
+        text();  // custom method
+        h.path = text();
+        h.query = text();
+        h.headers = text();
+        h.pattern = text();
+        h.ip = text();
+        const uint32_t count = u32(p + at);
+        at += 4;
+        for (uint32_t i = 0; i < count; i++) {
+          std::string name = text();
+          h.params.emplace_back(std::move(name), text());
+        }
+        heads.push_back(std::move(h));
+      } else if (kind == 2) {
+        const uint32_t len = u32(p + at + 12);
+        bodies[id].append((const char*)p + at + 16, len);
+        at += 16 + len;
+      } else if (kind == 3) {
+        ended.push_back(id);
+        at += 12;
+      } else {
+        const uint32_t len = u32(p + at + 16);
+        errors.emplace_back(id, std::string((const char*)p + at + 20, len));
+        at += 20 + len;
+      }
+    }
+  }
+};
+
+}  // namespace
+
+TEST(IsolateIoTest, ARequestIsReadAndAnsweredOnThePollingThread) {
+  LoopDriver d;
+  d.server->registerRoute(Method::Get, "", "/users/:id", -1);
+  const int64_t port = d.start();
+  EXPECT_EQ(d.server->loopCountForTesting(), 1u);  // one loop per claimer
+  EXPECT_EQ(d.loop, 0);
+  EXPECT_GE(d.wakes.load(), 1);  // start() dealt the loop and said so
+  const int fd = connectTo((int)port);
+  ASSERT_GE(fd, 0);
+  sendStr(fd, "GET /users/42?x=1 HTTP/1.1\r\nHost: test\r\n\r\n");
+  ASSERT_TRUE(d.pollUntil([&] { return d.heads.size() == 1; }));
+  const LoopDriver::Head first = d.heads[0];
+  EXPECT_EQ(first.path, "/users/42");
+  EXPECT_EQ(first.query, "x=1");
+  EXPECT_EQ(first.pattern, "/users/:id");
+  ASSERT_EQ(first.params.size(), 1u);
+  EXPECT_EQ(first.params[0].first, "id");
+  EXPECT_EQ(first.params[0].second, "42");
+  EXPECT_EQ(first.headers, std::string("Host\0test", 9));
+  EXPECT_EQ(first.ip, "127.0.0.1");
+  EXPECT_FALSE(first.hasBody);
+  EXPECT_EQ(d.server->inFlightRequests(), 1);
+  // The answer is on the socket when respond returns: no poll in between.
+  d.respond(first.id, 200, "user 42");
+  const std::string one = readOneResponse(fd);
+  EXPECT_EQ(statusOf(one), 200);
+  EXPECT_EQ(bodyOf(one), "user 42");
+  EXPECT_EQ(d.server->inFlightRequests(), 0);
+  d.respond(first.id, 200, "twice");  // an id answers once
+  // Keep-alive: the connection takes the next request.
+  sendStr(fd, "GET /users/7 HTTP/1.1\r\nHost: test\r\n\r\n");
+  ASSERT_TRUE(d.pollUntil([&] { return d.heads.size() == 2; }));
+  d.respond(d.heads[1].id, 200, "user 7");
+  EXPECT_EQ(bodyOf(readOneResponse(fd)), "user 7");
+  close(fd);
+}
+
+TEST(IsolateIoTest, AnIdleLoopIsWatchedAndItsIsolateWoken) {
+  LoopDriver d;
+  d.server->registerRoute(Method::Get, "", "/x", -1);
+  const int64_t port = d.start();
+  ASSERT_TRUE(d.pollUntilIdle());
+  const int idle = d.wakes.load();
+  const int fd = connectTo((int)port);
+  ASSERT_GE(fd, 0);
+  sendStr(fd, "GET /x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+  // Nobody polls: the waiter sees the connection and wakes the isolate.
+  for (int i = 0; i < 400 && d.wakes.load() == idle; i++)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  EXPECT_GT(d.wakes.load(), idle);
+  ASSERT_TRUE(d.pollUntil([&] { return d.heads.size() == 1; }));
+  // Idle again while the "handler" runs; its late answer closes the
+  // connection, which the loop has to finish: the isolate is woken for it.
+  ASSERT_TRUE(d.pollUntilIdle());
+  const int armed = d.wakes.load();
+  d.respond(d.heads[0].id, 200, "ok");
+  EXPECT_GT(d.wakes.load(), armed);
+  EXPECT_EQ(bodyOf(readAll(fd)), "ok");
+  close(fd);
+  EXPECT_TRUE(d.pollUntil([&] { return d.server->liveConnections() == 0; }));
+}
+
+TEST(IsolateIoTest, BodiesReachTheIsolateInOrder) {
+  LoopDriver d;
+  d.server->registerRoute(Method::Post, "", "/echo", -1);
+  d.server->registerRoute(Method::Post, "", "/up", -1, /*isWebSocket=*/false,
+                          /*streamBody=*/true, /*maxBodyBytes=*/8);
+  const int64_t port = d.start();
+  // A buffered body: the head, then its bytes, then its end, in one batch.
+  const int fd = connectTo((int)port);
+  ASSERT_GE(fd, 0);
+  sendStr(fd, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\n\r\nabcd");
+  ASSERT_TRUE(d.pollUntil([&] { return d.ended.size() == 1; }));
+  ASSERT_EQ(d.heads.size(), 1u);
+  const LoopDriver::Head small = d.heads[0];
+  EXPECT_TRUE(small.hasBody);
+  EXPECT_FALSE(small.bodyComplete);  // the end record says so
+  EXPECT_EQ(d.bodies[small.id], "abcd");
+  EXPECT_EQ(d.ended[0], small.id);
+  d.respond(small.id, 200, d.bodies[small.id]);
+  EXPECT_EQ(bodyOf(readOneResponse(fd)), "abcd");
+  d.server->ackBody(small.id, 1);
+  close(fd);
+  // A streamed upload over its cap: the head, the bytes, then the error.
+  const int up = connectTo((int)port);
+  ASSERT_GE(up, 0);
+  sendStr(up, "POST /up HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n"
+              "Connection: close\r\n\r\n4\r\n0123\r\n8\r\n456789AB\r\n0\r\n\r\n");
+  ASSERT_TRUE(d.pollUntil([&] { return !d.errors.empty(); }));
+  ASSERT_EQ(d.heads.size(), 2u);
+  EXPECT_FALSE(d.heads[1].bodyComplete);
+  EXPECT_EQ(d.errors[0].first, d.heads[1].id);
+  EXPECT_EQ(statusOf(d.readAllWhilePolling(up)), 413);
+  close(up);
+}
+
+TEST(IsolateIoTest, PipelinedRequestsAreAnsweredInOrder) {
+  LoopDriver d;
+  d.server->registerRoute(Method::Get, "", "/p", -1);
+  const int64_t port = d.start();
+  const int fd = connectTo((int)port);
+  ASSERT_GE(fd, 0);
+  sendStr(fd, "GET /p?n=1 HTTP/1.1\r\nHost: t\r\n\r\n"
+              "GET /p?n=2 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+  ASSERT_TRUE(d.pollUntil([&] { return d.heads.size() == 1; }));
+  for (int i = 0; i < 5; i++) d.poll();
+  EXPECT_EQ(d.heads.size(), 1u);  // one in flight per connection
+  // Answered in place; the request behind it is parsed by the next poll.
+  d.respond(d.heads[0].id, 200, "one");
+  ASSERT_TRUE(d.pollUntil([&] { return d.heads.size() == 2; }));
+  EXPECT_EQ(d.heads[1].query, "n=2");
+  d.respond(d.heads[1].id, 200, "two");
+  const std::string all = d.readAllWhilePolling(fd);
+  const size_t one = all.find("one");
+  const size_t two = all.find("two");
+  ASSERT_NE(one, std::string::npos);
+  ASSERT_NE(two, std::string::npos);
+  EXPECT_LT(one, two);
+  close(fd);
+}
+
+TEST(IsolateIoTest, AnAnswerTheSocketCannotTakeAtOnceIsQueued) {
+  LoopDriver d;
+  d.server->registerRoute(Method::Get, "", "/big", -1);
+  const int64_t port = d.start();
+  const int fd = connectTo((int)port);
+  ASSERT_GE(fd, 0);
+  sendStr(fd, "GET /big HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+  ASSERT_TRUE(d.pollUntil([&] { return d.heads.size() == 1; }));
+  // Far more than a socket buffer: part goes out now, the loop sends the rest.
+  const std::string big(8 * 1024 * 1024, 'x');
+  d.respond(d.heads[0].id, 200, big);
+  const std::string all = d.readAllWhilePolling(fd);
+  EXPECT_EQ(statusOf(all), 200);
+  EXPECT_EQ(bodyOf(all).size(), big.size());
+  close(fd);
+}
+
+TEST(IsolateIoTest, AnAnswerFromAnotherThreadWaitsForTheLoop) {
+  LoopDriver d;
+  d.server->registerRoute(Method::Get, "", "/x", -1);
+  const int64_t port = d.start();
+  const int fd = connectTo((int)port);
+  ASSERT_GE(fd, 0);
+  sendStr(fd, "GET /x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+  ASSERT_TRUE(d.pollUntil([&] { return d.heads.size() == 1; }));
+  const int64_t id = d.heads[0].id;
+  // Not the loop's isolate: the answer is queued, never written from there.
+  std::thread other([&] {
+    d.server->respond(id, 200, {{"Content-Type", "text/plain"}},
+                      (const uint8_t*)"late", 4);
+  });
+  other.join();
+  EXPECT_EQ(bodyOf(d.readAllWhilePolling(fd)), "late");
+  close(fd);
+}
+
+TEST(IsolateIoTest, StreamedAnswersGoOutFromTheCallingThread) {
+  LoopDriver d;
+  d.server->registerRoute(Method::Get, "", "/s", -1);
+  const int64_t port = d.start();
+  const int fd = connectTo((int)port);
+  ASSERT_GE(fd, 0);
+  sendStr(fd, "GET /s HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+  ASSERT_TRUE(d.pollUntil([&] { return d.heads.size() == 1; }));
+  const int64_t id = d.heads[0].id;
+  {
+    const UvReactor::CallerLoop own(d.loop);
+    d.server->startStream(id, 200, {{"Content-Type", "text/plain"}});
+    d.server->sendStreamChunk(id, (const uint8_t*)"ab", 2, false);
+    d.server->sendStreamChunk(id, (const uint8_t*)"cd", 2, true);
+  }
+  EXPECT_EQ(dechunk(bodyOf(d.readAllWhilePolling(fd))), "abcd");
+  close(fd);
+}
+
+TEST(IsolateIoTest, ALoopClosesWithItsIsolateAndOnStop) {
+  LoopDriver d;
+  const int64_t port = d.start();
+  NullEmitter late;
+  EXPECT_EQ(d.server->claimLoop(&late), -1);  // every loop has its isolate
+  EXPECT_EQ(d.server->batchLength(7), 0u);
+  EXPECT_EQ(d.server->batchData(7), nullptr);
+  EXPECT_EQ(d.server->pollLoop(7), -1);
+  // The isolate goes away: nobody is left to run its loop, so it closes.
+  EXPECT_TRUE(d.server->removeEmitter(&d));
+  EXPECT_EQ(d.server->loopOf(&d), -1);
+  EXPECT_EQ(d.server->pollLoop(d.loop), -1);
+  EXPECT_LT(connectTo((int)port), 0);  // nothing listens any more
+  d.server->stop();
+  EXPECT_EQ(d.server->pollLoop(d.loop), -1);
+}
+
+TEST(IsolateIoTest, ClaimsAfterStartTakeAFreeLoopOrNone) {
+  UvReactor inlined;
+  ServerConfig cfg;
+  cfg.port = 0;
+  cfg.inlineIo = true;
+  inlined.configure(cfg);
+  ASSERT_EQ(inlined.start(2).kind, ErrorKind::None);  // nobody claimed yet
+  NullEmitter a, b, c;
+  EXPECT_EQ(inlined.claimLoop(&a), 0);
+  EXPECT_EQ(inlined.claimLoop(&b), 1);
+  EXPECT_EQ(inlined.claimLoop(&c), -1);
+  EXPECT_EQ(inlined.loopOf(&b), 1);
+  EXPECT_GE(inlined.pollLoop(1), 0);
+  inlined.stop();
+  // A reactor that runs its own loop threads has no loop to give.
+  UvReactor threaded;
+  ServerConfig plain;
+  plain.port = 0;
+  threaded.configure(plain);
+  ASSERT_EQ(threaded.start(1).kind, ErrorKind::None);
+  EXPECT_EQ(threaded.claimLoop(&a), -1);
+  EXPECT_EQ(threaded.loopOf(&a), -1);
+  EXPECT_EQ(threaded.pollLoop(0), -1);
+  threaded.stop();
+}
+
+namespace {
+
+bool readableWithin(int fd, int ms) {
+  struct pollfd p = {fd, POLLIN, 0};
+  return poll(&p, 1, ms) > 0;
+}
+
+/// Loopback delivery is not synchronous everywhere (macOS queues it): what
+/// was just sent is in the peer's socket after this.
+void settle() { std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+
+/// Two connections whose requests reach the isolate in one batch.
+struct BatchOfTwo {
+  LoopDriver d;
+  int a = -1, b = -1;
+
+  void open(const std::string& extraOnA = "") {
+    const int64_t port = d.start();
+    a = connectTo((int)port);
+    b = connectTo((int)port);
+    ASSERT_GE(a, 0);
+    ASSERT_GE(b, 0);
+    ASSERT_TRUE(d.pollUntilIdle());  // both accepted
+    sendStr(a, "GET /x?a HTTP/1.1\r\nHost: t\r\n\r\n" + extraOnA);
+    sendStr(b, "GET /x?b HTTP/1.1\r\nHost: t\r\n\r\n");
+    settle();
+    ASSERT_TRUE(d.pollUntil([&] { return !d.heads.empty(); }));
+    ASSERT_EQ(d.heads.size(), 2u);  // one poll read both
+  }
+
+  ~BatchOfTwo() {
+    if (a >= 0) close(a);
+    if (b >= 0) close(b);
+  }
+};
+
+}  // namespace
+
+TEST(IsolateIoTest, AnswersToABatchLeaveTogetherAtTheNextPoll) {
+  BatchOfTwo t;
+  t.d.server->setHeldMaxForTesting(std::chrono::seconds(30));
+  t.d.server->registerRoute(Method::Get, "", "/x", -1);
+  // A pipelines a second request behind its first.
+  t.open("GET /x?a2 HTTP/1.1\r\nHost: t\r\n\r\n");
+  if (HasFatalFailure()) return;
+  for (const auto& h : t.d.heads) t.d.respond(h.id, 200, h.query);
+  EXPECT_EQ(t.d.server->inFlightRequests(), 0);  // answered, for the handlers
+  EXPECT_FALSE(readableWithin(t.a, 50));
+  EXPECT_FALSE(readableWithin(t.b, 0));
+  // The next poll writes both, then parses what A had pipelined.
+  ASSERT_TRUE(t.d.pollUntil([&] { return t.d.heads.size() == 3; }));
+  EXPECT_EQ(bodyOf(readOneResponse(t.a)), "a");
+  EXPECT_EQ(bodyOf(readOneResponse(t.b)), "b");
+  // A batch of one has nothing to leave with: answered in place.
+  EXPECT_EQ(t.d.heads[2].query, "a2");
+  t.d.respond(t.d.heads[2].id, 200, "alone");
+  EXPECT_EQ(bodyOf(readOneResponse(t.a)), "alone");
+}
+
+TEST(IsolateIoTest, AHeldAnswerDoesNotWaitForAnIsolateThatStopsPolling) {
+  BatchOfTwo t;
+  t.d.server->registerRoute(Method::Get, "", "/x", -1);
+  t.open();
+  if (HasFatalFailure()) return;
+  // One handler answers, the next one never returns: no poll follows.
+  const auto& first = t.d.heads[0];
+  t.d.respond(first.id, 200, "sent");
+  const int fd = first.query == "a" ? t.a : t.b;
+  ASSERT_TRUE(readableWithin(fd, 3000));
+  EXPECT_EQ(bodyOf(readOneResponse(fd)), "sent");
+}
+
+TEST(IsolateIoTest, HeldAnswersAreWrittenWhenTheLoopCloses) {
+  BatchOfTwo t;
+  t.d.server->setHeldMaxForTesting(std::chrono::seconds(30));
+  t.d.server->registerRoute(Method::Get, "", "/x", -1);
+  t.open();
+  if (HasFatalFailure()) return;
+  for (const auto& h : t.d.heads) t.d.respond(h.id, 200, h.query);
+  t.d.server->stop();
+  EXPECT_EQ(bodyOf(readAll(t.a)), "a");
+  EXPECT_EQ(bodyOf(readAll(t.b)), "b");
+}
+
+TEST(IsolateIoTest, WhatTheEngineAnswersItselfLeavesWithinThePoll) {
+  LoopDriver d;
+  d.server->setHeldMaxForTesting(std::chrono::seconds(30));
+  const int64_t port = d.start();  // no routes: every request is a 404
+  // More than a poll writes the usual way: the later answers are held and
+  // leave together once the loop has run.
+  std::vector<int> fds;
+  for (int i = 0; i < 12; i++) {
+    fds.push_back(connectTo((int)port));
+    ASSERT_GE(fds.back(), 0);
+  }
+  ASSERT_TRUE(d.pollUntilIdle());
+  for (const int fd : fds) sendStr(fd, "GET /nope HTTP/1.1\r\nHost: t\r\n\r\n");
+  settle();
+  ASSERT_TRUE(d.pollUntilIdle());
+  // Nothing waits for another poll.
+  for (const int fd : fds) {
+    EXPECT_TRUE(readableWithin(fd, 3000));
+    EXPECT_EQ(statusOf(readOneResponse(fd)), 404);
+    close(fd);
+  }
+}
+
+TEST(IsolateIoTest, APollHandsTheIsolateABoundedBatch) {
+  LoopDriver d;
+  d.server->registerRoute(Method::Get, "", "/x", -1);
+  const int64_t port = d.start();
+  std::vector<int> fds;
+  for (int i = 0; i < 40; i++) {
+    fds.push_back(connectTo((int)port));
+    ASSERT_GE(fds.back(), 0);
+  }
+  ASSERT_TRUE(d.pollUntilIdle());
+  for (size_t i = 0; i < fds.size(); i++)
+    sendStr(fds[i], "GET /x?" + std::to_string(i) + " HTTP/1.1\r\nHost: t\r\n\r\n");
+  settle();
+  ASSERT_TRUE(d.pollUntil([&] { return !d.heads.empty(); }));
+  EXPECT_EQ(d.heads.size(), 32u);  // the rest were read and wait their turn
+  // The next poll hands over what was left, answered or not.
+  d.poll();
+  ASSERT_EQ(d.heads.size(), 40u);
+  std::set<std::string> seen;
+  for (const auto& h : d.heads) seen.insert(h.query);
+  EXPECT_EQ(seen.size(), 40u);  // each request once
+  for (const auto& h : d.heads) d.respond(h.id, 200, h.query);
+  ASSERT_TRUE(d.pollUntilIdle());
+  for (size_t i = 0; i < fds.size(); i++) {
+    EXPECT_EQ(bodyOf(readOneResponse(fds[i])), std::to_string(i));
+    close(fds[i]);
+  }
+}
+
+// An engine is started again under the same key after a hot restart. A drain
+// that ended the previous run must not make the new one refuse connections.
+TEST(UvReactorTest, ADrainDoesNotOutliveItsRun) {
+  Fixture f(echoAnswer());
+  f.server->registerRoute(Method::Get, "", "/x", -1);
+  ServerConfig cfg;
+  const int64_t first = startWith(f, cfg);
+  f.server->beginDrain();
+  const int refused = connectTo((int)first);
+  ASSERT_GE(refused, 0);
+  sendStr(refused, "GET /x HTTP/1.1\r\nHost: t\r\n\r\n");
+  EXPECT_EQ(statusOf(readAll(refused)), 503);  // and a clean close, no reset
+  close(refused);
+  f.server->stop();
+  const int64_t second = startWith(f, cfg);
+  const int fd = connectTo((int)second);
+  ASSERT_GE(fd, 0);
+  sendStr(fd, "GET /x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+  EXPECT_EQ(statusOf(readAll(fd)), 200);
+  close(fd);
 }

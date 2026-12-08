@@ -245,6 +245,30 @@ public:
         // return false;
     }
 
+    int64_t claimLoop(int64_t wakePort) override {
+        // TODO: implement claimLoop
+        throw std::runtime_error("Not implemented: claimLoop");
+        // return 0;
+    }
+
+    int64_t pollLoop() override {
+        // TODO: implement pollLoop
+        throw std::runtime_error("Not implemented: pollLoop");
+        // return 0;
+    }
+
+    int64_t batchLength() override {
+        // TODO: implement batchLength
+        throw std::runtime_error("Not implemented: batchLength");
+        // return 0;
+    }
+
+    void* batchData() override {
+        // TODO: implement batchData
+        throw std::runtime_error("Not implemented: batchData");
+        // return nullptr;
+    }
+
     void respondFile(int64_t requestId, int64_t status, NitroCppBuffer headers, const std::string& path, int64_t offset, int64_t length) override {
         // TODO: implement respondFile
         throw std::runtime_error("Not implemented: respondFile");

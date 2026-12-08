@@ -1,5 +1,6 @@
 // Unit tests for the engine's small pieces: method/status tables, the
-// registry, router edge lookups, stream abort, and the WebSocket codec.
+// registry, router edge lookups, stream abort, the WebSocket codec and the
+// request-head parser's field lines.
 #include <gtest/gtest.h>
 
 #include <initializer_list>
@@ -8,6 +9,7 @@
 
 #include "engine/Common.h"
 #include "engine/EngineRegistry.h"
+#include "engine/EngineTypes.h"
 #include "engine/PendingTable.h"
 #include "engine/Router.h"
 #include "engine/WsCodec.h"
@@ -133,6 +135,71 @@ TEST(WsCodecTest, Utf8ValidationCoversEveryShape) {
   EXPECT_FALSE(ok({0xff}));                   // invalid lead byte
   EXPECT_FALSE(ok({0xe2, 0x82}));             // truncated sequence
   EXPECT_FALSE(ok({0xe2, 0x41, 0x41}));       // bad continuation byte
+}
+
+// The rules a field line is read by (RFC 9112 §5), one byte at a time. The
+// parser reads eight bytes at a time and has to agree on every line.
+bool fieldLineAccepted(const std::string& line) {
+  size_t colon = std::string::npos;
+  bool highName = false;
+  bool highValue = false;
+  for (size_t i = 0; i < line.size(); i++) {
+    const unsigned char u = (unsigned char)line[i];
+    if (u < 0x20 && u != '\t') return false;
+    if (u == ':' && colon == std::string::npos) {
+      colon = i;
+    } else if (u >= 0x80) {
+      (colon == std::string::npos ? highName : highValue) = true;
+    }
+  }
+  if (line.front() == ' ' || line.front() == '\t') return false;
+  if (colon == std::string::npos || colon == 0) return false;
+  if (line[colon - 1] == ' ' || line[colon - 1] == '\t') return false;
+  if (highName) return false;
+  const size_t from = line.find_first_not_of(" \t", colon + 1);
+  if (!highValue || from == std::string::npos) return true;
+  const size_t to = line.find_last_not_of(" \t");
+  return ws::validUtf8((const uint8_t*)line.data() + from, to - from + 1);
+}
+
+TEST(HttpParseTest, EveryByteAtEveryOffsetOfAFieldLineIsJudgedAlike) {
+  // Value lengths 0..17 put every offset on both sides of an eight-byte step.
+  size_t accepted = 0;
+  size_t refused = 0;
+  for (size_t valueLength = 0; valueLength <= 17; valueLength++) {
+    const std::string plain =
+        "X-Field: " + std::string("abcdefghijklmnopq").substr(0, valueLength);
+    for (size_t at = 0; at < plain.size(); at++) {
+      for (int byte = 0; byte < 256; byte++) {
+        if (byte == '\n') continue;  // would end the line: a different head
+        std::string line = plain;
+        line[at] = (char)byte;
+        const std::string raw = "GET / HTTP/1.1\r\n" + line + "\r\n\r\n";
+        const ParsedHead head = parseRequestHead(raw, raw.size() - 4);
+        const bool expected = fieldLineAccepted(line);
+        ASSERT_EQ(head.ok, expected)
+            << "byte " << byte << " at " << at << " of a " << line.size()
+            << "-byte line";
+        (expected ? accepted : refused)++;
+      }
+    }
+  }
+  EXPECT_GT(accepted, 1000u);
+  EXPECT_GT(refused, 1000u);
+  // A two-byte character anywhere in the value is text; in the name it is not.
+  for (size_t at = 9; at + 2 <= 26; at++) {
+    std::string line = "X-Field: abcdefghijklmnopq";
+    line.replace(at, 2, "\xc3\xa9");
+    const std::string raw = "GET / HTTP/1.1\r\n" + line + "\r\n\r\n";
+    const ParsedHead head = parseRequestHead(raw, raw.size() - 4);
+    ASSERT_TRUE(head.ok) << at;
+    ASSERT_EQ(head.headers.size(), 1u);
+    EXPECT_EQ(head.headers[0].value, line.substr(9));
+  }
+  std::string name = "X-Field: v";
+  name.replace(2, 2, "\xc3\xa9");
+  const std::string raw = "GET / HTTP/1.1\r\n" + name + "\r\n\r\n";
+  EXPECT_FALSE(parseRequestHead(raw, raw.size() - 4).ok);
 }
 
 }  // namespace

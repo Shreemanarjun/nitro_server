@@ -257,7 +257,7 @@ Future<void> fragment17(NitroServer server) async {
   // MAX_CONNECTIONS_PER_IP MAX_REQUESTS_PER_CONNECTION MAX_IN_FLIGHT_REQUESTS MAX_CONNECTION_AGE_MS
   // KEEP_ALIVE_TIMEOUT_MS DEFAULT_TIMEOUT_MS HEADER_TIMEOUT_MS WRITE_TIMEOUT_MS BODY_TIMEOUT_MS
   // STREAM_IDLE_TIMEOUT_MS STREAM_MAX_BUFFER_BYTES WS_IDLE_TIMEOUT_MS WS_MAX_BUFFER_BYTES
-  // WS_COMPRESSION RESPONSE_TIMING EXPOSE_ERROR_DETAILS PROXY_PROTOCOL HTTP_PROTOCOL
+  // WS_COMPRESSION RESPONSE_TIMING EXPOSE_ERROR_DETAILS PROXY_PROTOCOL HTTP_PROTOCOL IO
   // TLS_CERT_FILE+TLS_KEY_FILE | TLS_CERT_PEM+TLS_KEY_PEM TLS_MIN_VERSION (1.2|1.3)
   // TLS_CIPHERS TLS_CIPHER_SUITES TLS_CLIENT_CA_FILE | TLS_CLIENT_CA_PEM
   // A value that does not parse throws FormatException.
@@ -269,6 +269,11 @@ Future<void> fragment18(NitroServer server) async {
     setup,
   );
   server.reloadTls(const TlsConfig(certFile: 'renewed.pem', keyFile: 'renewed.key')); // no downtime
+}
+
+void fragmentIsolateIo() {
+  const ServerConfig(isolates: 0, io: ServerIo.engineThreads); // always the engine's threads
+  const ServerConfig(io: ServerIo.isolates); // the isolate runs its loop, even alone
 }
 
 Future<void> fragment19(NitroServer server) async {

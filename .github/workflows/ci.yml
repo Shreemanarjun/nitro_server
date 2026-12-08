@@ -36,6 +36,10 @@ jobs:
       - run: ./build/lib/nitro_server_tests/nitro_server_engine_tests
       - run: bash tool/coverage.sh
       - run: bash tool/cpp_coverage.sh 90
+      # The whole suite again with every server's socket loops run by its
+      # isolates (ServerConfig.io): same behaviour, the other threading model.
+      - name: Dart suite with isolate-driven I/O
+        run: NITRO_SERVER_IO=isolates dart test
       # Production crash gate: drive every @Native native-free path (streams, WS,
       # @zeroCopy returns, concurrency, multi-isolate, bind/close) under aggressive
       # allocator diagnostics and assert a single engine image — guards the

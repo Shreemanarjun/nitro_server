@@ -37,6 +37,27 @@ inline std::vector<Header> decodeHeaderList(NitroCppBuffer buf) {
   return out;
 }
 
+/// The same decode into [out], reusing its strings: the hot answer path keeps
+/// one list per thread, so a response allocates nothing here once warm.
+inline void decodeHeaderListInto(NitroCppBuffer buf, std::vector<Header>& out) {
+  NitroRecordReader r(buf);
+  const int32_t n = r.readInt32();
+  if (n < 0 || n > 1024) throw std::runtime_error("Wire: bad header count");
+  for (int32_t i = 0; i < n; i++) r.readInt();  // Skip the offset table.
+  out.resize((size_t)n);
+  const auto text = [&r](std::string& into) {
+    const int32_t len = r.readInt32();
+    if (len < 0 || (size_t)len > r._size - r._offset)
+      throw std::runtime_error("Wire: header past the buffer");
+    into.assign(reinterpret_cast<const char*>(r._data + r._offset), (size_t)len);
+    r._offset += (size_t)len;
+  };
+  for (int32_t i = 0; i < n; i++) {
+    text(out[(size_t)i].name);
+    text(out[(size_t)i].value);
+  }
+}
+
 /// Parses an unregisterRoute method token: `*` → All, otherwise the uppercase
 /// HTTP token (unknown tokens → Custom, mirroring parseMethod).
 inline Method parseUnregisterMethod(const std::string& token,

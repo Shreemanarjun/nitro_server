@@ -215,10 +215,42 @@ final class FastCalls {
     List<String> setCookies, [
     int timingUs = -1,
   ]) {
+    final plain = setCookies.isEmpty && timingUs < 0;
+    if (plain && _holds(headers)) return; // the buffer has these bytes already
     final timing = timingUs >= 0 ? serverTiming(timingUs) : null;
     final need = headerListBytes(headers, setCookies, timing);
     if (need > _headerCap) _growHeaders(need);
     encodeHeaderList(headers, _headerView, _headerData, setCookies, timing);
+    _held.clear();
+    _holding = plain;
+    if (plain) {
+      for (final entry in headers.entries) {
+        _held
+          ..add(entry.key)
+          ..add(entry.value);
+      }
+    }
+  }
+
+  /// The strings (key, value, key, value…) of the header map the buffer was
+  /// last encoded from, when it was a plain map: no cookies, no timing.
+  final List<String> _held = [];
+  bool _holding = false;
+
+  /// Whether the buffer still holds [headers]' encoding: the same strings in
+  /// the same order (by identity: strings are immutable, so identical strings
+  /// encode to the same bytes).
+  bool _holds(Map<String, String> headers) {
+    if (!_holding || _held.length != 2 * headers.length) return false;
+    var i = 0;
+    for (final entry in headers.entries) {
+      if (!identical(entry.key, _held[i]) ||
+          !identical(entry.value, _held[i + 1])) {
+        return false;
+      }
+      i += 2;
+    }
+    return true;
   }
 
   /// The `Server-Timing` value for a response that took [us] microseconds:

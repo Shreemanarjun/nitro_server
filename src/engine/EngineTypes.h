@@ -27,6 +27,9 @@ struct ServerConfig {
   int64_t maxRequestsPerConn = 100;
   /// libuv event-loop count / worker cap (engine-specific). `<= 0`: auto.
   int64_t workerThreads = 0;
+  /// Isolate-driven I/O: loops get no thread of their own; the isolate that
+  /// claims a loop runs it (UvReactor::pollLoop). Not on Windows.
+  bool inlineIo = false;
   int64_t maxConnections = 0;       // <= 0: unlimited.
   int64_t maxConnectionsPerIp = 0;  // <= 0: unlimited.
   int64_t headerTimeoutMs = 0;      // <= 0: the idle timeout applies.
@@ -109,6 +112,10 @@ struct ParsedHead {
 /// Parses one request head; `headEnd` is the offset of its `\r\n\r\n`.
 /// Exposed for the fuzz target; the engine calls the same parser.
 ParsedHead parseRequestHead(const std::string& raw, size_t headEnd);
+/// The same parse into [out], reusing its storage: the hot path keeps one
+/// head per thread, so a request allocates nothing here once warm.
+void parseRequestHeadInto(const std::string& raw, size_t headEnd,
+                          ParsedHead& out);
 
 /// Sink for request dispatch. Production code posts into the Nitro streams;
 /// tests record calls. Payloads passed to emitBodyData are malloc-owned and
@@ -138,6 +145,9 @@ class Emitter {
                              int opcode, int code) = 0;
   virtual void emitEvent(ServerEventKind kind, int64_t requestId,
                          const std::string& message) = 0;
+  /// Isolate-driven I/O: the claimed loop has work while its isolate is idle.
+  /// Called from the loop's waiter thread.
+  virtual void emitWake() {}
 };
 
 }  // namespace nitroserver

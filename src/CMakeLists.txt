@@ -60,7 +60,7 @@ if(NOT MSVC AND NOT "${_NITRO_CFG}" MATCHES "^(DEBUG|RELEASE|RELWITHDEBINFO|MINS
 endif()
 
 set(NITRO_NATIVE "${CMAKE_CURRENT_SOURCE_DIR}/native")
-# NITRO_LINK_SPEC_CHECKSUM 64237283177f5510
+# NITRO_LINK_SPEC_CHECKSUM 165ad07115a78f77
 set(GENERATED_CPP "${CMAKE_CURRENT_SOURCE_DIR}/../lib/src/generated/cpp")
 
 # ── Android: keep the static libc++ private ──────────────────────────────────

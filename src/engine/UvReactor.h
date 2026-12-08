@@ -24,6 +24,8 @@
 #include <uv.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -58,13 +60,11 @@ class UvReactor {
   size_t payloadLogCountForTesting() { return pending_.payloadLogCountForTesting(); }
   /// Live request-location entries (every answered request's entry must be
   /// gone).
-  size_t requestTableCountForTesting() {
-    std::lock_guard<std::mutex> lk(reqMutex_);
-    return reqLoc_.size();
-  }
+  size_t requestTableCountForTesting() { return (size_t)inFlightRequests(); }
   // Number of event loops (threads) the server started with. Test seam for the
   // workerThreads loop-count cap.
   size_t loopCountForTesting() const { return loops_.size(); }
+  void setHeldMaxForTesting(std::chrono::nanoseconds d) { heldMaxNs_.store(d.count()); }
   // Pin the dispatch width and freeze the adaptive controller, so a test can
   // exercise the raw emitter round-robin (0 = deal across every emitter).
   void setDispatchWidthForTesting(size_t w) {
@@ -117,8 +117,14 @@ class UvReactor {
   bool overInFlightBudget();
 
   /// Answers request [id] from any thread. No-op if the connection is gone.
+  // [headerLines] may carry headerLines(headers) built earlier: a caller that
+  // answers with the same headers again and again builds them once.
   void respond(int64_t id, int64_t status, const std::vector<Header>& headers,
-               const uint8_t* body, size_t bodyLen);
+               const uint8_t* body, size_t bodyLen,
+               const std::string* headerLines = nullptr);
+  // The `name: value\r\n` lines a response head carries for [headers]: the
+  // ones the engine does not own, with a token name and a safe value.
+  static std::string headerLines(const std::vector<Header>& headers);
 
   /// Releases body-chunk payloads with sequence < [ackedChunks] (the runner's
   /// cumulative ack). Frees native memory; safe from any thread.
@@ -137,8 +143,74 @@ class UvReactor {
   /// the request. Cross-thread. An empty non-terminal chunk is skipped.
   void sendStreamChunk(int64_t id, const uint8_t* chunk, size_t n, bool last);
 
+  // ── Isolate-driven I/O (ServerConfig::inlineIo) ──────────────────────────
+  // Loops have no thread: the isolate that claimed one runs it by calling
+  // pollLoop, so a request is read, handled and answered on one thread.
+  // Gives [e] a loop to run: its index, -1 when loops run their own threads,
+  // or -2 before start(), which then deals one loop to every claimer and
+  // wakes it (Emitter::emitWake).
+  int claimLoop(Emitter* e);
+  int loopOf(Emitter* e);  // the loop [e] was given, or -1
+  // What the last pollLoop of loop [idx] produced for its isolate: request
+  // heads and body chunks as flat records (see LoopSink), in arrival order.
+  // Valid until the next pollLoop of that loop.
+  const uint8_t* batchData(int idx) const;
+  size_t batchLength(int idx) const;
+  // Runs loop [idx] once without blocking. Returns the callbacks run; 0 means
+  // the loop was idle and its waiter now watches it (Emitter::emitWake when
+  // there is work); -1 once the loop is closed.
+  int64_t pollLoop(int idx);
+  // The loop the calling thread drives, for the duration of an engine call:
+  // an answer for that loop is written on the spot instead of queued.
+  struct CallerLoop {
+    explicit CallerLoop(int idx) : prev(tlsCallerLoop) { tlsCallerLoop = idx; }
+    ~CallerLoop() { tlsCallerLoop = prev; }
+    CallerLoop(const CallerLoop&) = delete;
+    CallerLoop& operator=(const CallerLoop&) = delete;
+    int prev;
+  };
+
  private:
   struct Conn;
+  class LoopSink;
+  struct ReqLoc {
+    int loopIdx;
+    int64_t connId;
+    bool isHead;
+    bool keepAlive;
+    bool isH2 = false;  // answer routes to the conn's Http2Session, not raw write
+    bool hasPayload = true;  // body payloads may be tracked for it (PendingTable)
+  };
+  // Ids (connections and requests) carry their loop above a 48-bit sequence,
+  // so any thread finds a request's table without a server-wide lock. The
+  // loop goes in the HIGH bits: Dart's hash tables index by the low bits of an
+  // int, and a constant there put every id of an isolate in one bucket
+  // (measured: 243k -> 205k req/s).
+  static constexpr int kSeqBits = 48;
+  static constexpr int kMaxLoops = 1024;
+  // An answer held for its batch leaves at the isolate's next poll. When that
+  // poll does not come (a handler that blocks), the waiter sends what has
+  // waited this long. It looks every kHeldTick: a 1 ms tick cost 1.5-2% of a
+  // saturated core (measured), so an answer may wait about 5 ms at worst.
+  std::atomic<int64_t> heldMaxNs_{1'000'000};  // 1 ms
+  static constexpr std::chrono::milliseconds kHeldTick{4};
+  static constexpr size_t kHeldAnswerMax = 8192;  // larger: written, not copied
+  // The engine's own answers are held only once a poll has made this many:
+  // a loop with little to do writes them the usual way, and the completions
+  // keep its isolate polling. Holding all of them let the isolate park after
+  // every poll (`/static`, two cores: p99 0.4 -> 1.6 ms, measured).
+  static constexpr uint32_t kHoldAfter = 8;
+  // Requests one poll hands its isolate. With all 64 of a saturated loop in
+  // one batch the answers of the first wait for the handlers of the rest, and
+  // every socket has gone cold by the time it is written to. One server
+  // core, `/hello`, measured: 8 -> 142k req/s, 16 -> 153k, 32 -> 160k with a
+  // p99 of 0.61 ms, no cap -> 157k with 0.85 ms.
+  static constexpr uint32_t kBatchHeads = 32;
+  static int64_t steadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
   struct Loop {
     uv_loop_t loop{};
     uv_async_t async{};
@@ -170,6 +242,46 @@ class UvReactor {
     std::vector<Pending> queue;
     bool stopping = false;  // set cross-thread; acted on by onAsync (loop thread)
     UvReactor* owner = nullptr;
+    // In-flight requests dispatched by this loop: where each answer goes.
+    // Written by the loop, read by whoever answers (reqMutex).
+    std::mutex reqMutex;
+    std::unordered_map<int64_t, ReqLoc> reqs;
+    ParsedHead head;    // the request head being handled (processConn)
+    int64_t idSeq = 0;  // loop thread only
+    int64_t newId() { return ((int64_t)index << kSeqBits) | ++idSeq; }
+    // Isolate-driven I/O. runMutex serializes every touch of the loop (the
+    // owning isolate's polls and answers, stop(), the waiter's overdue flush).
+    int index = 0;
+    bool inlineMode = false;
+    std::atomic<Emitter*> inlineEmitter{nullptr};  // the claiming isolate
+    std::mutex runMutex;
+    bool closed = false;               // handles closed (under runMutex)
+    uint64_t activity = 0;             // callbacks run (under runMutex)
+    std::atomic<bool> armed{false};    // waiter owes a wake when work shows up
+    std::thread waiter;
+    std::mutex wMutex;
+    std::condition_variable wCv;
+    bool wStop = false;                // under wMutex
+    int wTimeoutMs = 0;                // next timer, set when arming (wMutex)
+    int wakePipe[2] = {-1, -1};        // breaks the waiter's poll (pokeWaiter)
+    std::atomic<bool> wWatching{false};  // the waiter is inside that poll
+    std::string batch;                 // records for the isolate (LoopSink)
+    std::string scratch;               // head of an answer written in place
+    std::chrono::steady_clock::time_point now{};  // taken once per pollLoop
+    std::vector<int64_t> resume;       // conns with a request left to parse
+    // Answers held so that a batch's writes leave back to back (flushHeld).
+    struct Held {
+      int64_t connId;
+      size_t off, len;                 // its bytes in heldBytes
+      bool keepAlive;
+    };
+    std::vector<Held> held;
+    std::string heldBytes;
+    uint32_t batchHeads = 0;           // request heads in [batch]
+    uint32_t pollAnswers = 0;          // answers the engine made in this poll
+    bool holding = false;              // the isolate is working through a batch
+    std::atomic<int64_t> heldSinceNs{0};  // steady time of held[0]; 0 = none
+    std::unique_ptr<Emitter> sink;     // what this loop's connections emit to
   };
 
   // Carries a write's payload (kept alive until completion) + its conn.
@@ -181,13 +293,6 @@ class UvReactor {
   };
 
   // Where a request lives, for respond() to route the answer to its loop.
-  struct ReqLoc {
-    int loopIdx;
-    int64_t connId;
-    bool isHead;
-    bool keepAlive;
-    bool isH2 = false;  // answer routes to the conn's Http2Session, not raw write
-  };
 
   static void onConnection(uv_stream_t* server, int status);
   static void onAsync(uv_async_t* async);
@@ -203,10 +308,10 @@ class UvReactor {
   void emitStreamBytes(Conn* c);        // stream a Content-Length streamBody
   void emitStreamChunked(Conn* c);      // stream a chunked streamBody
   void abortStreamTooLarge(Conn* c);    // chunked upload over the body cap: 413
+  void lingerClose(Conn* c);            // FIN, drain to EOF, then close
 #ifdef NITRO_SERVER_HTTP2
   void createH2Session(Conn* c);        // attach an Http2Session (loop thread)
   bool feedH2(Conn* c);                 // feed buffered bytes to the session
-  void lingerClose(Conn* c);            // FIN, drain to EOF, then close
   int loopIndexOf(const Conn* c) const; // this conn's loop index, for reqLoc
 #endif
   void wsProcess(Conn* c);              // decode WebSocket frames (loop thread)
@@ -233,7 +338,27 @@ class UvReactor {
   void wsHandshake(Conn* c, const ParsedHead& head, const MatchResult& m,
                    const std::string& path, const std::string& query);
   // Loop thread: write bytes; when done, resume reading / close iff `finish`.
+  // A small whole answer made inside a poll is held instead (see flushHeld).
   void writeAnswer(Conn* c, std::string bytes, bool keepAlive, bool finish);
+  void queueAnswer(Conn* c, std::string bytes, bool keepAlive, bool finish);
+  // An isolate answering on the loop it runs: one writev, no queue, and the
+  // request is finished in place (or held, while the isolate works through a
+  // batch). False when the connection has to take the queued path (TLS, or
+  // writes already waiting).
+  bool answerNow(Loop* lp, const ReqLoc& loc, int64_t status,
+                 const std::vector<Header>& headers, const uint8_t* body,
+                 size_t bodyLen, bool sendBody,
+                 const std::string* headerLines);
+  // The answer is fully written: reset the connection for its next request.
+  // [parseNow] false defers a pipelined request to the next pollLoop.
+  void finishRequest(Conn* c, bool keepAlive, bool parseNow);
+  // A whole answer, written without the queue; what the socket does not take
+  // goes through writeAnswer. Finishes the request.
+  void writeNow(Conn* c, const uv_buf_t* bufs, unsigned count, bool keepAlive);
+  int sendNow(Conn* c, const uv_buf_t* bufs, unsigned count);
+  // An answer whose bytes sit at heldBytes[off..] waits for flushHeld.
+  void holdAnswer(Conn* c, size_t off, bool keepAlive);
+  void flushHeld(Loop* lp);
   // Loop thread: write bytes now without touching request state (100-continue,
   // TLS handshake flights). TLS-aware.
   void writeRaw(Conn* c, std::string bytes);
@@ -241,14 +366,29 @@ class UvReactor {
   void pushWrite(const ReqLoc& loc, std::string bytes, bool finish);
   // Any thread: look up request [id]; erases the reqLoc when [erase].
   bool lookupReq(int64_t id, ReqLoc& out, bool erase);
+  Loop* reqLoopOf(int64_t id) const;  // the loop whose table holds [id]
+  void dropReq(int64_t id);           // forget [id] (already answered)
   MatchResult match(Method m, const std::string& custom,
                     const std::string& path) const;
   Emitter* nextEmitter();  // round-robin pick, or null when none bound
+  Emitter* emitterFor(Loop* lp);  // the loop's own isolate, else nextEmitter
+  void kick(Loop* lp);            // run lp's queue: here if the caller owns it
+  void closeLoop(Loop* lp);       // close every handle and run to completion
+  static void waiterMain(Loop* lp);
+  static void pokeWaiter(Loop* lp);  // out of its poll, to look at the loop again
+  // The time to stamp a connection with: an isolate-driven loop reads the
+  // clock once per poll (the idle and write timeouts are far coarser).
+  static std::chrono::steady_clock::time_point nowOf(const Loop* lp) {
+    return lp->inlineMode ? lp->now : std::chrono::steady_clock::now();
+  }
+  static thread_local int tlsCallerLoop;   // see CallerLoop
+  static thread_local Loop* tlsPolling;    // the loop this thread is inside
   void broadcastEvent(ServerEventKind kind, int64_t requestId,
                       const std::string& message);  // to every sink
 
   std::mutex emitterMutex_;
   std::vector<Emitter*> emitters_;
+  std::vector<Emitter*> claimers_;  // claimLoop before start() (emitterMutex_)
   std::atomic<uint64_t> emitterRr_{0};
   // Active dispatch width: heads deal round-robin over the first N emitters
   // only (0 = all). Lets a controller concentrate light handlers on one
@@ -282,7 +422,6 @@ class UvReactor {
   // counters both starting at 1 caused HTTP requests to be dropped whenever a
   // request id swept past a live WebSocket connection id, and risked a
   // double-free when their PendingTable payload logs aliased.
-  std::atomic<int64_t> nextId_{1};
   std::atomic<bool> running_{false};
   std::atomic<bool> draining_{false};
   // SSL_CTX*; opaque here to keep OpenSSL out of the header. Atomic: loop
@@ -292,8 +431,7 @@ class UvReactor {
   PendingTable pending_;  // body-chunk payload logs (freed on ack / stop)
 
   // reqId -> where to send the answer. Guarded (respond is cross-thread).
-  std::mutex reqMutex_;
-  std::unordered_map<int64_t, ReqLoc> reqLoc_;
+  std::mutex reqMutex_;  // guards h2StreamAccum_ and wsConnLoop_
 #ifdef NITRO_SERVER_HTTP2
   // h2 has no chunked framing: a streamed response (startStream + chunks) is
   // buffered per request and sent as one DATA body on the terminal chunk.

@@ -969,10 +969,6 @@ void UvReactor::waiterMain(Loop* lp) {
       });
       if (lp->wStop) return;
       timeout = lp->wTimeoutMs;
-      // Said out loud for the static analyzer: it does not see the lock go
-      // with the scope after a condition wait, and then calls the pipe read
-      // below a blocking call inside a critical section.
-      lk.unlock();
     }
     if (!armed) {
       const int64_t since = lp->heldSinceNs.load(std::memory_order_acquire);
@@ -992,6 +988,7 @@ void UvReactor::waiterMain(Loop* lp) {
     lp->wWatching.store(false);
     if (fds[1].revents != 0) {  // poked: closeLoop (wStop is set) or pollLoop
       char drop[64];
+      // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection): no lock is held here; the analyzer counts libstdc++'s unique_lock twice
       if (read(lp->wakePipe[0], drop, sizeof drop) < 0) { /* nothing there */ }
       continue;
     }
@@ -1229,12 +1226,17 @@ StatusResult UvReactor::start(int loops) {
   if (n > kMaxLoops) n = kMaxLoops;  // ids carry the loop above kSeqBits
   // Isolate-driven I/O: one loop per isolate that asked for one, no spare
   // (a loop nobody runs would strand the connections the kernel deals it).
+  // A claim is for this start only, whichever mode it runs in: one left over
+  // from a run on engine threads would get a loop here that nobody polls
+  // (requests then hang wherever the kernel spreads connections over the
+  // listeners, as Linux does).
   std::vector<Emitter*> claimers;
-  if (inlineIo) {
+  {
     std::lock_guard<std::mutex> lk(emitterMutex_);
     claimers.swap(claimers_);
-    if (!claimers.empty()) n = (int)claimers.size();
   }
+  if (!inlineIo) claimers.clear();
+  if (!claimers.empty()) n = (int)claimers.size();
   // Manual override: pin the dispatch width and disable the adaptive
   // controller (for benchmarking a fixed width). Otherwise the controller
   // starts concentrated (width 1, so its first measurement is a valid
@@ -3685,6 +3687,10 @@ void UvReactor::tlsOnRead(Conn* c, const char* data, size_t n) {
 #endif  // NITRO_SERVER_TLS
 
 void UvReactor::stop() {
+  {
+    std::lock_guard<std::mutex> lk(emitterMutex_);
+    claimers_.clear();  // a claim never carries over to the next start
+  }
   if (!running_.exchange(false)) return;
   bool keepLoops = false;
   for (auto& lp : loops_) {

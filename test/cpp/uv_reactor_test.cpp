@@ -4909,6 +4909,44 @@ TEST(IsolateIoTest, APollHandsTheIsolateABoundedBatch) {
   }
 }
 
+// An engine is reused under its key (hot restart; one test file after
+// another). A claim from a run on engine threads must not get a loop in a
+// later isolate-driven run: nobody would poll it, and on Linux the kernel
+// hands that listener its share of the connections.
+TEST(IsolateIoTest, AClaimDoesNotOutliveTheStartItWasMadeFor) {
+  UvReactor engine;
+  ServerConfig threaded;
+  threaded.port = 0;
+  engine.configure(threaded);
+  NullEmitter gone;
+  engine.addEmitter(&gone);
+  EXPECT_EQ(engine.claimLoop(&gone), -2);  // every runner asks before start
+  ASSERT_EQ(engine.start(1).kind, ErrorKind::None);
+  EXPECT_EQ(engine.loopOf(&gone), -1);  // engine threads: no loop to give
+  engine.stop();
+
+  ServerConfig inlined;
+  inlined.port = 0;
+  inlined.inlineIo = true;
+  engine.configure(inlined);
+  NullEmitter live;
+  engine.addEmitter(&live);
+  EXPECT_EQ(engine.claimLoop(&live), -2);
+  ASSERT_EQ(engine.start().kind, ErrorKind::None);
+  EXPECT_EQ(engine.loopCountForTesting(), 1u);  // one claimer, one loop
+  EXPECT_EQ(engine.loopOf(&live), 0);
+  EXPECT_EQ(engine.loopOf(&gone), -1);
+  engine.stop();
+
+  // A claim that never saw its start is dropped by stop() as well.
+  EXPECT_EQ(engine.claimLoop(&gone), -2);
+  engine.stop();
+  EXPECT_EQ(engine.claimLoop(&live), -2);
+  ASSERT_EQ(engine.start().kind, ErrorKind::None);
+  EXPECT_EQ(engine.loopCountForTesting(), 1u);
+  engine.stop();
+}
+
 // An engine is started again under the same key after a hot restart. A drain
 // that ended the previous run must not make the new one refuse connections.
 TEST(UvReactorTest, ADrainDoesNotOutliveItsRun) {

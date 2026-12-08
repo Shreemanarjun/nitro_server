@@ -35,6 +35,9 @@ import 'package:test/test.dart';
 
 import 'support/tls_cert.dart';
 
+/// The engine-wide mode override the suite may be run under (see CI).
+final _ioForced = Platform.environment['NITRO_SERVER_IO'];
+
 String? _locateLibrary() {
   for (final candidate in nitroServerLibraryCandidates()) {
     if (File(candidate).existsSync()) return File(candidate).absolute.path;
@@ -471,8 +474,11 @@ void main() {
     test(
       'isolates: 2 spawns a helper; adaptive dispatch concentrates light load',
       () async {
+        // Adaptive dispatch belongs to the engine's threads. With
+        // isolate-driven I/O (the default for two isolates) each isolate
+        // serves the connections the kernel deals its listener.
         server = await NitroServer.bind(
-          const ServerConfig(isolates: 2),
+          const ServerConfig(isolates: 2, io: ServerIo.engineThreads),
           _whoSetup,
         );
         expect(server!.isolates, 2);
@@ -488,7 +494,9 @@ void main() {
         // the engine measures as worth parallelizing arrives.
         expect(seen, hasLength(1));
       },
-      skip: skipReason,
+      skip: _ioForced == 'isolates'
+          ? 'NITRO_SERVER_IO=isolates overrides the config this test needs'
+          : skipReason,
     );
 
     test('aggregatedMetrics sums requests across every isolate', () async {

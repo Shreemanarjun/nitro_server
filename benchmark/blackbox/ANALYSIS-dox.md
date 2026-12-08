@@ -1,10 +1,10 @@
 # Why dox_core is faster than nitro_server on handler routes
 
-Status 2026-12-08, after the twelve steps under "Progress": with the default
-config nitro is at 1.01–1.10× dox on the light handler routes with two server
-cores (both at the load generator's ceiling) and 0.94–1.05× with one, ahead on
-`/work` (1.5×) and on a 4 KiB `POST` (1.9×). The rest of this note is how it got
-there.
+Status 2026-12-09, after step 12 under "Progress": with the default config
+nitro is at 1.01–1.10× dox on the light handler routes with two server cores
+(both at the load generator's ceiling) and 0.94–1.05× with one, ahead on
+`/work` (1.5×) and on a 4 KiB `POST` (1.9×). Step 13 adds about 2% on one
+core. The rest of this note is how it got there.
 
 Follow-up to [REPORT-dox.md](REPORT-dox.md) (2026-12-07). That run measured
 dox_core 3.2.13 at 2.0–2.3× nitro's req/s on light handler routes with 2 server
@@ -177,6 +177,8 @@ connections, 5 reps of 5 s, medians. The threaded side moves between runs
 - [x] Step 12: at most 32 requests per poll; answers leave through `send`;
       a head's record is written with one resize; header lines are checked
       eight bytes at a time (see "One server core").
+- [x] Step 13: a burst sends first, straight off the list of held answers,
+      and settles the connections afterwards (see "One server core").
 - [ ] Left in user space, each a few tens of nanoseconds per request: the
       parser still copies names and values into an intermediate head; the
       request table is a node-based map behind a mutex; six thread-local
@@ -306,8 +308,8 @@ profiled run, so 7.34 µs against 6.08 µs of the core per request):
 | of that, waking the reader (`__wake_up_sync_key`) | 0.99 µs | 0.48 µs |
 | `read` / `recvfrom`, the whole call | 0.53 µs | 0.40 µs |
 
-Both make one read and one write per request and one `epoll_pwait` per batch
-(64 requests for nitro, 21 for dox). The difference is inside `write`. On
+Both make one read and one write per request and poll once per batch. The
+difference is inside `write`. On
 loopback the sender's `write` also runs the receiving side and wakes its
 thread, and a thread that is still awake costs nothing to wake. dox queues a
 batch's answers and writes them back to back at its next poll, so the
@@ -400,9 +402,22 @@ dox's on every route but `/static`. Per request it now spends less in user
 space than dox (1.75 against 1.98 µs) and more in the kernel (4.17 against
 3.69 µs): waking the reader 0.62 against 0.43 µs, `epoll_pwait` 0.17 against
 0.11 µs (libuv polls level-triggered, so every ready socket is looked at
-twice), the rest spread over the receive path. Smaller batches do not make the
-wake-ups cheaper (0.57 µs a request at 64, 0.62 at 32, 0.71 at 20, 0.69 at
-16). Why the same writes cost dox less is not explained.
+twice), the rest spread over the receive path.
+
+Step 13. What makes the same write dearer is how often the reader has gone to
+sleep. Counted on the load generator (voluntary context switches of its three
+threads), it sleeps 0.102 times per request against nitro and 0.072 against
+dox, and a wake-up costs the writer about 6 µs here (0.62 / 0.102 and
+0.43 / 0.072: an idle virtual CPU is parked by the hypervisor). That is the
+whole difference in waking the reader. Smaller batches do not help (0.57 µs a
+request with 64 per batch, 0.62 with 32, 0.71 with 20, 0.69 with 16): what
+keeps the reader awake is answers arriving faster than it works them off, and
+dox's were 2.8 µs apart, nitro's 3.2. So a burst now sends first, straight
+off the list of held answers (descriptor, offset, length), and looks at the
+connections only afterwards. Same binary with and without, interleaved, 5
+reps on one core: `/hello` 169k to 173k req/s, `/users/42` 158.5k to 160.9k
+(dox 179k and 164.5k in that run). The tables above are from before this
+step: its full run fell in a busy hour on the machine and is not used.
 
 One rep of the first two-core run of step 11 had nitro at about 40k req/s for
 70 s. Sixteen further reps did not repeat it, and the engine-thread and dox

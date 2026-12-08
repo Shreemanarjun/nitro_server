@@ -272,6 +272,12 @@ class UvReactor {
     // Answers held so that a batch's writes leave back to back (flushHeld).
     struct Held {
       int64_t connId;
+      // Set for an answer the isolate gave between two polls: the connection
+      // cannot be freed before the loop runs again, so the flush sends on
+      // [fd] without looking anything up. Null: find connId first.
+      Conn* conn;
+      int fd;
+      int wrote;                       // what that send returned
       size_t off, len;                 // its bytes in heldBytes
       bool keepAlive;
     };
@@ -356,8 +362,13 @@ class UvReactor {
   // goes through writeAnswer. Finishes the request.
   void writeNow(Conn* c, const uv_buf_t* bufs, unsigned count, bool keepAlive);
   int sendNow(Conn* c, const uv_buf_t* bufs, unsigned count);
+  // What follows a send of a whole answer: finish the request, queue what
+  // the socket did not take, or drop a peer that is gone.
+  void settleWrite(Conn* c, const uv_buf_t* bufs, unsigned count, int wrote,
+                   bool keepAlive);
   // An answer whose bytes sit at heldBytes[off..] waits for flushHeld.
-  void holdAnswer(Conn* c, size_t off, bool keepAlive);
+  // [betweenPolls]: given by the isolate, not from inside the loop.
+  void holdAnswer(Conn* c, size_t off, bool keepAlive, bool betweenPolls);
   void flushHeld(Loop* lp);
   // Loop thread: write bytes now without touching request state (100-continue,
   // TLS handshake flights). TLS-aware.

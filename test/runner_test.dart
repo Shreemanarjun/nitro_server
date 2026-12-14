@@ -407,6 +407,15 @@ void main() {
       expect(acks, [(9, 3)]);
     });
 
+    test('the end of an answered request is not parked as early', () async {
+      await addEcho('/');
+      await driveRequest(fake, requestId: 20);
+      fake.chunks.add(fakeEnd(20)); // answered already: nothing waits for it
+      fake.chunks.add(fakeEnd(21)); // its head is still to come
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(runner.earlyEndIdsForTesting, {21});
+    });
+
     test('early chunks are acked when complete', () async {
       runner.addRoute(HttpMethod.post, '', '/e', null, (_) async {
         return const ResponseContext();

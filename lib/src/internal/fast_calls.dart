@@ -18,7 +18,6 @@ library;
 
 import 'package:nitro/nitro.dart';
 
-import '../api/json_writer.dart';
 import '../nitro_server.native.dart';
 
 // Bound like the generated bindings (same code asset), so they resolve to the
@@ -143,32 +142,6 @@ final class FastCalls {
     _check();
   }
 
-  /// Answers [requestId] straight from a [JsonWriter]'s native buffer — no
-  /// `toBytes()` copy (writer→Dart) and no `_stageBody` copy (Dart→native); the
-  /// engine reads the writer buffer synchronously (win ③). The caller keeps the
-  /// writer alive across this call and disposes it afterwards.
-  void respondFromWriter(
-    int requestId,
-    int status,
-    Map<String, String> headers,
-    JsonWriter writer, [
-    List<String> setCookies = const [],
-    int timingUs = -1,
-  ]) {
-    if (_disposed) return;
-    _encodeHeaders(headers, setCookies, timingUs);
-    _respond(
-      _instanceId,
-      requestId,
-      status,
-      _headers,
-      writer.nativeBufferPointer,
-      writer.byteLength,
-      _err,
-    );
-    _check();
-  }
-
   /// Same contract as the generated `startStream`. A non-negative [timingUs]
   /// appends one `Server-Timing` header (see [serverTiming]).
   void startStream(
@@ -215,27 +188,53 @@ final class FastCalls {
     List<String> setCookies, [
     int timingUs = -1,
   ]) {
-    final plain = setCookies.isEmpty && timingUs < 0;
-    if (plain && _holds(headers)) return; // the buffer has these bytes already
-    final timing = timingUs >= 0 ? serverTiming(timingUs) : null;
-    final need = headerListBytes(headers, setCookies, timing);
-    if (need > _headerCap) _growHeaders(need);
-    encodeHeaderList(headers, _headerView, _headerData, setCookies, timing);
-    _held.clear();
-    _holding = plain;
-    if (plain) {
-      for (final entry in headers.entries) {
-        _held
-          ..add(entry.key)
-          ..add(entry.value);
+    final timed = timingUs >= 0;
+    // The buffer may have these bytes already: all but the timing's value.
+    if (setCookies.isNotEmpty || timed != _heldTimed || !_holds(headers)) {
+      final need = headerListBytes(
+        headers,
+        setCookies,
+        timed ? _widestTiming : null,
+      );
+      if (need > _headerCap) _growHeaders(need);
+      // The timing goes last, its value empty for now: [_timingAt] is where
+      // the value's bytes start (its length is the i32 before them).
+      _timingAt = encodeHeaderList(
+        headers,
+        _headerView,
+        _headerData,
+        setCookies,
+        timed ? '' : null,
+      );
+      _held.clear();
+      _holding = setCookies.isEmpty;
+      _heldTimed = timed;
+      if (_holding) {
+        for (final entry in headers.entries) {
+          _held
+            ..add(entry.key)
+            ..add(entry.value);
+        }
       }
+    }
+    if (timed) {
+      final end = putServerTiming(timingUs, _headerView, _timingAt);
+      _headerData
+        ..setInt32(_timingAt - 4, end - _timingAt, Endian.little)
+        ..setInt32(0, end - 4, Endian.little);
     }
   }
 
   /// The strings (key, value, key, value…) of the header map the buffer was
-  /// last encoded from, when it was a plain map: no cookies, no timing.
+  /// last encoded from, when it had no cookies; [_heldTimed]: with a
+  /// `Server-Timing` entry after them.
   final List<String> _held = [];
   bool _holding = false;
+  bool _heldTimed = false;
+  int _timingAt = 0;
+
+  // Room for any timing value.
+  static const _widestTiming = 'app;dur=9223372036854775.807';
 
   /// Whether the buffer still holds [headers]' encoding: the same strings in
   /// the same order (by identity: strings are immutable, so identical strings
@@ -258,6 +257,35 @@ final class FastCalls {
   /// One source of truth for both the fast path and the generated path.
   static String serverTiming(int us) =>
       'app;dur=${(us / 1000).toStringAsFixed(3)}';
+
+  /// Writes [serverTiming] of [us] (not negative) into [view] from [at],
+  /// digit by digit: no string is made. Returns the position after it.
+  static int putServerTiming(int us, Uint8List view, int at) {
+    var j = at;
+    for (var i = 0; i < _appDur.length; i++) {
+      view[j++] = _appDur.codeUnitAt(i);
+    }
+    final ms = us ~/ 1000;
+    var digits = 1;
+    for (var t = ms; t >= 10; t ~/= 10) {
+      digits++;
+    }
+    j += digits;
+    var p = j;
+    var v = ms;
+    do {
+      view[--p] = 0x30 + v % 10;
+      v ~/= 10;
+    } while (v != 0);
+    final rest = us % 1000;
+    view[j++] = 0x2e; // .
+    view[j++] = 0x30 + rest ~/ 100;
+    view[j++] = 0x30 + rest ~/ 10 % 10;
+    view[j++] = 0x30 + rest % 10;
+    return j;
+  }
+
+  static const _appDur = 'app;dur=';
 
   /// Upper bound on the encoded size of [headers] plus [setCookies] plus an
   /// optional `server-timing: [timing]` header: 3 bytes per UTF-16 unit (the

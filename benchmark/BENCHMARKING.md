@@ -145,13 +145,13 @@ run, interleaved, and compare medians:
 
 ```
 benchmark/blackbox/run.sh --cpus 0-5 --mem 4g --reps 5 --duration 8s \
-  --base <git-ref> --frameworks "nitro-base nitro-dylib"
+  --base <git-ref> --frameworks "nitro-base nitro-native"
 ```
 
 `--base <ref>` exports the tree at `<ref>` (a clean `git archive`, never the
 dirty checkout), builds it inside the image exactly like the working tree and
 serves it as `nitro-base`; the report then carries a "nitro-base vs
-nitro-dylib" section with the per-route delta. A delta inside ±5% on every
+nitro-native" section with the per-route delta. A delta inside ±5% on every
 route is noise at this rep count; outside it, rerun with more reps before
 believing it.
 

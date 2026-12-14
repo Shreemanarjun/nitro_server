@@ -21,12 +21,10 @@ add_executable(nitro_server_engine_tests
   wire_test.cpp
   uv_reactor_test.cpp
   dispatch_controller_test.cpp
-  json_writer_test.cpp
   brotli_test.cpp
   http2_session_test.cpp
   "${CMAKE_CURRENT_SOURCE_DIR}/../../src/engine/Router.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/../../src/engine/HttpParse.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../../src/engine/JsonWriter.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/../../src/engine/EngineRegistry.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/../../src/engine/UvReactor.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/../../src/engine/Brotli.cpp"

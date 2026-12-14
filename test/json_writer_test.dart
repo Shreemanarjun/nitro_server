@@ -1,24 +1,12 @@
-// JsonWriter (native-backed) — every method produces bytes identical to
-// jsonEncode. Loads the cmake-built library; skips when it is absent, like
-// server_e2e_test.
+// JsonWriter — every method produces bytes identical to jsonEncode.
 import 'dart:convert';
-import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:nitro_server/nitro_server.dart';
 import 'package:test/test.dart';
 
-String? _locate() {
-  for (final c in nitroServerLibraryCandidates()) {
-    if (File(c).existsSync()) return File(c).absolute.path;
-  }
-  return null;
-}
-
 void main() {
-  final libPath = _locate();
-
   group('JsonWriter', () {
     Uint8List enc(void Function(JsonWriter) build) {
       final w = JsonWriter();
@@ -42,6 +30,98 @@ void main() {
       matches((w) => w.writeString('hi'), 'hi');
     });
 
+    test('integers at the limits match jsonEncode', () {
+      for (final v in [
+        0, 9, 10, 99, 100, 999999999, -1, -9, -10, -100, //
+        1 << 31, -(1 << 31), 1 << 53, 9007199254740993,
+        9223372036854775807, -9223372036854775807, -9223372036854775808,
+      ]) {
+        matches((w) => w.writeInt(v), v);
+        matches(
+          (w) => w
+            ..beginArray()
+            ..writeInt(v)
+            ..writeInt(v)
+            ..endArray(),
+          [v, v],
+        );
+      }
+    });
+
+    test('the buffer grows under every kind of token', () {
+      // Each document is far past the first allocation.
+      final long = 'x' * 5000;
+      final wide = 'é"\n' * 2000;
+      final token = JsonToken('k' * 300); // past the short-copy path
+      final rows = [
+        for (var i = 0; i < 2000; i++)
+          {'id': i, 'score': i * 1.5, 'ok': i.isEven},
+      ];
+      matches((w) => w.writeString(long), long);
+      matches((w) => w.writeString(wide), wide);
+      matches((w) => w.writeRaw(jsonEncode(rows)), rows);
+      matches((w) => w.writeValue(rows), rows);
+      matches(
+        (w) => w
+          ..beginObject()
+          ..keyToken(token)
+          ..writeStringToken(token)
+          ..key(wide)
+          ..writeNull()
+          ..endObject(),
+        {'k' * 300: 'k' * 300, wide: null},
+      );
+      matches((w) {
+        w.beginArray();
+        for (var i = 0; i < 20000; i++) {
+          w.writeInt(-i);
+        }
+        w.endArray();
+      }, [for (var i = 0; i < 20000; i++) -i]);
+      matches(
+        (w) {
+          w.beginArray();
+          for (var i = 0; i < 20000; i++) {
+            w
+              ..writeDouble(i + 0.25)
+              ..writeBool(i.isOdd)
+              ..writeNull();
+          }
+          w.endArray();
+        },
+        [
+          for (var i = 0; i < 20000; i++) ...[i + 0.25, i.isOdd, null],
+        ],
+      );
+    });
+
+    test('doubles of up to three decimals match jsonEncode', () {
+      final random = math.Random(7);
+      final values = <double>[
+        0.001, -0.001, 0.002, 0.009, 0.01, 0.1, 0.5, 0.25, 0.125, 0.999, //
+        1.001, 1.01, 1.1, 42.5, 298.75, -3.14, 1e12 + 0.5, 9007199254740.991,
+        9007199254740.992, 0.0005, 0.0015, 0.00149, 1.0005, 123456.7891,
+      ];
+      for (var i = 0; i < 20000; i++) {
+        final k = random.nextInt(1 << 32) - (1 << 31);
+        final exact = k / const [10, 100, 1000][i % 3];
+        values.add(exact);
+        // The doubles next to it are not that decimal: they take the long way.
+        final bits = ByteData(8)..setFloat64(0, exact);
+        if (exact != 0) {
+          bits.setInt64(0, bits.getInt64(0) + (i.isEven ? 1 : -1));
+          values.add(bits.getFloat64(0));
+        }
+      }
+      for (final value in values) {
+        expect(
+          utf8.decode(enc((w) => w.writeDouble(value))),
+          jsonEncode(value),
+          reason: '$value',
+        );
+      }
+    });
+
     test('doubles match jsonEncode', () {
       for (final d in [0.0, 1.5, 3.0, -2.25, 0.1, 1e21, 1e-7, 1e100, 100.0]) {
         matches((w) => w.writeDouble(d), d);
@@ -49,8 +129,8 @@ void main() {
     });
 
     test('writeDouble is byte-identical to jsonEncode across many doubles', () {
-      // The native formatter (std::to_chars shortest + Dart's ECMAScript-style
-      // rendering) must match double.toString() exactly. Edge cases + a fuzz.
+      // Whole numbers take a path of their own (digits, then `.0`): it must
+      // agree with double.toString() exactly. Edge cases + a fuzz.
       final edges = <double>[
         0.0, -0.0, 1.0, -1.0, 0.5, 0.25, 1.5, 3.0, 298.5, 100.0, 1234.5,
         0.1, 0.2, 0.3, 0.0001, 1e-6, 1e-7, 1e20, 1e21, 1e22, 1e-20, 1e-21,
@@ -418,7 +498,7 @@ void main() {
         throwsStateError,
       );
     });
-  }, skip: libPath == null ? 'native library not built' : null);
+  });
 }
 
 /// A value object with a `toJson()`, like a real domain type — writeValue must

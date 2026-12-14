@@ -74,7 +74,7 @@ int Http2Session::onBeginHeaders(nghttp2_session*, const nghttp2_frame* frame,
   auto* self = static_cast<Http2Session*>(user);
   auto* st = new Stream{};
   st->maxBody = self->maxBodyBytes_;
-  st->lastProgress = Clock::now();
+  st->lastProgress = self->now_;
   self->streams_[frame->hd.stream_id] = st;
   return 0;
 }
@@ -140,7 +140,7 @@ int Http2Session::onDataChunk(nghttp2_session*, uint8_t, int32_t streamId,
   auto* self = static_cast<Http2Session*>(user);
   Stream* st = self->streamFor(streamId);
   if (!st || st->rejected) return 0;  // already refused: stop buffering (bound)
-  st->lastProgress = Clock::now();
+  st->lastProgress = self->now_;
   // Enforce the body cap as it accrues — catches a chunked upload or a client
   // that under-declared content-length. Refuse before the handler ever runs.
   if (st->maxBody > 0 &&
@@ -179,7 +179,7 @@ void Http2Session::emitComplete(Stream* st, int32_t streamId) {
   reqToStream_[st->requestId] = streamId;
   st->emitted = true;
   if (st->timeoutMs > 0) {
-    st->deadline = Clock::now() + std::chrono::milliseconds(st->timeoutMs);
+    st->deadline = now_ + std::chrono::milliseconds(st->timeoutMs);
     st->hasDeadline = true;
   }
   const bool hasBody = !st->body.empty();
@@ -199,8 +199,8 @@ void Http2Session::emitComplete(Stream* st, int32_t streamId) {
     }
     st->body.clear();  // handed over: do not hold a second copy until close
     st->body.shrink_to_fit();
+    emitter_->emitBodyEnd(st->requestId);
   }
-  emitter_->emitBodyEnd(st->requestId);
 }
 
 int Http2Session::onFrameRecv(nghttp2_session*, const nghttp2_frame* frame,
@@ -213,7 +213,7 @@ int Http2Session::onFrameRecv(nghttp2_session*, const nghttp2_frame* frame,
   if (frame->hd.type == NGHTTP2_HEADERS &&
       frame->headers.cat == NGHTTP2_HCAT_REQUEST) {
     if (Stream* st = self->streamFor(frame->hd.stream_id)) {
-      st->lastProgress = Clock::now();
+      st->lastProgress = self->now_;
       const MatchResult m =
           self->router_.match(st->method, st->customMethod, st->path);
       st->matched = m.matched;
@@ -349,15 +349,15 @@ ssize_t Http2Session::readBody(nghttp2_session*, int32_t, uint8_t* buf,
   return static_cast<ssize_t>(n);
 }
 
-void Http2Session::respond(int64_t requestId, int status,
-                           const std::vector<Header>& headers,
-                           std::string body) {
-  if (stopped_) return;  // draining/torn down: a late answer is a no-op
+bool Http2Session::submit(int64_t requestId, int status,
+                          const std::vector<Header>& headers,
+                          std::string body) {
+  if (stopped_) return false;  // draining/torn down: a late answer is a no-op
   const auto it = reqToStream_.find(requestId);
-  if (it == reqToStream_.end()) return;  // stream already closed/reset
+  if (it == reqToStream_.end()) return false;  // stream already closed/reset
   const int32_t streamId = it->second;
   Stream* st = streamFor(streamId);
-  if (!st) return;
+  if (!st) return false;
   // A HEAD response carries the same headers a GET would but no body bytes
   // (RFC 9110 §9.3.2), matching the HTTP/1.1 path's HEAD handling.
   const bool isHead = st->method == Method::Head;
@@ -397,20 +397,25 @@ void Http2Session::respond(int64_t requestId, int status,
   }
   nghttp2_submit_response(sess_, streamId, st->nva.data(), st->nva.size(),
                            hasBody ? &prd : nullptr);
-  pump();
+  return true;
 }
 
+// nghttp2 hands out one frame per call, in a buffer that is valid only until
+// the next call. They are gathered so the sink sees one buffer per pump: one
+// write (and one TLS record run) for a HEADERS + DATA pair, or for the answers
+// of many streams, instead of one per frame.
 void Http2Session::pump() {
   const uint8_t* out = nullptr;
-  for (ssize_t n; (n = nghttp2_session_mem_send(sess_, &out)) > 0;) {
-    // The buffer is valid only until the next mem_send2, so the sink must copy
-    // or write it now (the reactor's write path does).
-    sink_(out, static_cast<size_t>(n));
-  }
+  out_.clear();
+  for (ssize_t n; (n = nghttp2_session_mem_send(sess_, &out)) > 0;)
+    out_.append(reinterpret_cast<const char*>(out), static_cast<size_t>(n));
+  if (!out_.empty())
+    sink_(reinterpret_cast<const uint8_t*>(out_.data()), out_.size());
 }
 
 bool Http2Session::feed(const uint8_t* data, size_t len) {
   if (stopped_) return false;  // draining/torn down: ignore stray inbound bytes
+  now_ = Clock::now();  // one reading for every stream these bytes touch
   const ssize_t rv = nghttp2_session_mem_recv(sess_, data, len);
   if (rv < 0) return false;  // fatal: caller tears the connection down
   pump();

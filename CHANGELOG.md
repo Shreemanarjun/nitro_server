@@ -1,3 +1,24 @@
+## 1.1.1
+
+Numbers: HttpArena, two server cores, against 1.1.0.
+
+- HTTP/2: the answers of a batch leave in one write per connection, and a
+  request without a body no longer leaves an end marker behind in the runner.
+  h2c, 64 connections of 100 streams: 408k req/s against 102k.
+- HTTP/1.1 pipelining: an isolate takes a pipelined run in one batch and
+  answers it with one write; an answer given before its turn waits for it.
+  TLS connections and engine-thread loops are as before. 16 deep, 256
+  connections: 796k req/s against 277k.
+- `Server-Timing` (on by default) no longer makes every answer encode and
+  check its headers again, and an answer reads the clock once. Default
+  configuration, 256 connections: 253k req/s against 227k.
+- `JsonWriter` writes its bytes in Dart: no engine call per token, and it
+  works without the engine. 20 objects of 6 fields: 6.4 us against 11.4 us.
+  Removed with the native writer: `JsonToken.handle` / `pointer`,
+  `JsonWriter.nativeBufferPointer`, `ResponseContext.bodyWriterOrNull`
+  (`bodyWriter` is typed now).
+- Fix: `compress()` skipped a `ResponseContext.jsonWriter` body.
+
 ## 1.1.0
 
 - Plain Dart package: works without Flutter (`dart pub add nitro_server`).

@@ -90,6 +90,7 @@ class RecordEmitter : public Emitter {
     std::free(payload);
   }
   void emitBodyEnd(int64_t id) override {
+    ends++;
     if (!completed_.count(id)) finalize(id);
   }
   void emitBodyError(int64_t, uint8_t* payload, size_t, ErrorKind) override {
@@ -100,6 +101,7 @@ class RecordEmitter : public Emitter {
   }
   void emitEvent(ServerEventKind, int64_t, const std::string&) override {}
 
+  int ends = 0;  // body-end records emitted
   const std::vector<Seen>& seen() const { return seen_; }
   bool takeJob(Job& out) {
     if (jobs_.empty()) return false;
@@ -289,6 +291,7 @@ TEST(Http2SessionTest, ServesAGet) {
   EXPECT_EQ(em.seen()[0].query, "q=1");
   EXPECT_EQ(em.seen()[0].routePattern, "/hello");
   EXPECT_EQ(em.seen()[0].clientIp, "1.2.3.4");
+  EXPECT_EQ(em.ends, 0);  // no body: the head completes the request by itself
   EXPECT_EQ(cs[sid].status, 200);
   EXPECT_EQ(cs[sid].body, "hello:/hello");
   nghttp2_session_del(client);
@@ -325,6 +328,7 @@ TEST(Http2SessionTest, StreamsAPostBodyToTheEmitter) {
   ASSERT_EQ(em.seen().size(), 1u);
   EXPECT_EQ(em.seen()[0].method, Method::Post);
   EXPECT_EQ(em.seen()[0].body, "ping-pong");
+  EXPECT_EQ(em.ends, 1);
   EXPECT_EQ(cs[sid].status, 201);
   EXPECT_EQ(cs[sid].body, "n=9");
   nghttp2_session_del(client);

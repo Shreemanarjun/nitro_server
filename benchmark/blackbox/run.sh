@@ -12,7 +12,7 @@
 # way inside the image and served as the extra framework `nitro-base`, so two
 # builds of nitro are measured INTERLEAVED in one run — the only comparison the
 # methodology accepts for a small delta (two separate full runs drift more than
-# the delta). Typical: `--base HEAD --frameworks "nitro-base nitro-dylib"`.
+# the delta). Typical: `--base HEAD --frameworks "nitro-base nitro-native"`.
 #
 # CPU split: the pinned cpuset is halved — first half = server cores, second
 # half = oha (load generator) cores — so client and server never contend. Needs

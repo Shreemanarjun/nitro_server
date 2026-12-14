@@ -295,31 +295,32 @@ Middleware compress({
   final canBrotli = brotliAvailable();
   return (request, next) async {
     final response = await next(request);
-    final body = response.body;
-    if (body == null || body.length < minBytes) return response;
+    // A [ResponseContext.jsonWriter] body lives in its native writer.
+    final writer = response.bodyWriter;
+    final length = response.body?.length ?? writer?.byteLength ?? 0;
+    if (length == 0 || length < minBytes) return response;
     final headers = response.headers;
     if (_headerValue(headers, 'content-encoding') != null) return response;
     final type = _headerValue(headers, 'content-type') ?? '';
     if (!contentTypes.any(type.toLowerCase().startsWith)) return response;
     final accept = request.header('accept-encoding') ?? '';
     // Brotli first (better ratio), then gzip.
-    if (canBrotli && _acceptsCoding(accept, 'br')) {
-      return _reencoded(
-        response,
-        headers,
-        'br',
-        brotliCompress(body, brotliQuality),
-      );
-    }
-    if (_acceptsCoding(accept, 'gzip')) {
-      return _reencoded(
-        response,
-        headers,
-        'gzip',
-        Uint8List.fromList(codec.encode(body)),
-      );
-    }
-    return response;
+    final coding = canBrotli && _acceptsCoding(accept, 'br')
+        ? 'br'
+        : _acceptsCoding(accept, 'gzip')
+        ? 'gzip'
+        : null;
+    if (coding == null) return response;
+    final body = response.bodyBytes;
+    writer?.release();
+    return _reencoded(
+      response,
+      headers,
+      coding,
+      coding == 'br'
+          ? brotliCompress(body, brotliQuality)
+          : Uint8List.fromList(codec.encode(body)),
+    );
   };
 }
 

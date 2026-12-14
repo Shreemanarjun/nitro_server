@@ -1,7 +1,7 @@
 // Native brotli codec + the compress() middleware's brotli path. Loads the
-// cmake-built library and skips when it is absent (like json_writer_test /
-// server_e2e_test). Where those run without the native library, compress()
-// falls back to gzip — covered separately in features_test.
+// cmake-built library and skips when it is absent (like server_e2e_test).
+// Where those run without the native library, compress() falls back to gzip —
+// covered separately in features_test.
 library;
 
 import 'dart:convert';
@@ -65,5 +65,50 @@ void main() {
         await client.close();
       },
     );
+
+    test('compress() compresses a jsonWriter body', () async {
+      final client = await NitroTestClient.start();
+      await client.server.use(compress(minBytes: 16));
+      await client.server.get(
+        '/rows/:n',
+        (request) => ResponseContext.jsonWriter((w) {
+          w.beginArray();
+          for (var i = 0; i < int.parse(request.param('n')!); i++) {
+            w.writeString('row $i');
+          }
+          w.endArray();
+        }),
+      );
+      final plain = jsonEncode([for (var i = 0; i < 300; i++) 'row $i']);
+      for (final coding in ['br', 'gzip']) {
+        // Repeated: each answer takes a writer from the pool and returns it.
+        for (var round = 0; round < 3; round++) {
+          final answer = await client.get(
+            '/rows/300',
+            headers: {'accept-encoding': coding},
+          );
+          expect(answer.headers['content-encoding'], coding);
+          expect(answer.body.length, lessThan(plain.length));
+          final bytes = Uint8List.fromList(answer.body);
+          expect(
+            utf8.decode(
+              coding == 'br' ? brotliDecompress(bytes) : gzip.decode(bytes),
+            ),
+            plain,
+          );
+        }
+      }
+      // Not accepted, or under minBytes: the writer's bytes go out as written.
+      final identity = await client.get('/rows/300');
+      expect(identity.headers['content-encoding'], isNull);
+      expect(utf8.decode(identity.body), plain);
+      final small = await client.get(
+        '/rows/1',
+        headers: {'accept-encoding': 'br'},
+      );
+      expect(small.headers['content-encoding'], isNull);
+      expect(utf8.decode(small.body), '["row 0"]');
+      await client.close();
+    });
   }, skip: libPath == null ? 'native library not built' : null);
 }

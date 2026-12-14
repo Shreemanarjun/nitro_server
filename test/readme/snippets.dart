@@ -153,7 +153,7 @@ Future<void> fragment10(NitroServer server) async {
 }
 
 Future<void> fragment11(NitroServer server) async {
-  final kId = JsonToken('id'), kName = JsonToken('name'); // hoist interned keys
+  final kId = JsonToken('id'), kName = JsonToken('name'); // encode the keys once
 
   await server.get('/report', (_) => ResponseContext.jsonWriter((w) {
     w..beginObject()..key('ok')..writeBool(true)..key('rows')..beginArray();

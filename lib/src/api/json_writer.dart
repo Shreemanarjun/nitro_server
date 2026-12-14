@@ -1,11 +1,10 @@
-/// A fast, native-backed JSON writer.
+/// A fast JSON writer.
 ///
-/// The handler drives it token by token; the bytes accumulate in a C++ buffer
-/// and cross into Dart once at the end. On a 200-record payload it serializes
-/// ~2.5x faster than `jsonEncode` + `utf8.encode` (dart:convert's
-/// `JsonUtf8Encoder`), byte-identical to `jsonEncode`. Use it for hot JSON
-/// response handlers; for one-off responses `ResponseContext.jsonBody` is
-/// simpler.
+/// The handler drives it token by token; the UTF-8 bytes go straight into one
+/// reused buffer, with no intermediate `String` or `Map`, and reach the engine
+/// in one call when the response is sent. Byte-identical to `jsonEncode`. Use
+/// it for hot JSON response handlers; for one-off responses
+/// `ResponseContext.jsonBody` is simpler.
 ///
 /// ```dart
 /// await server.get('/users', (_) => ResponseContext.jsonWriter((w) {
@@ -21,60 +20,87 @@
 /// ```
 ///
 /// Correctness of the shape (matched `begin`/`end`, a key before each object
-/// value) is the caller's, exactly like hand-writing JSON. Numbers: [writeInt]
-/// and [writeDouble] both format natively, byte-identical to `jsonEncode` for
-/// finite values — so `5` and `5.0` are the caller's choice, as with
-/// `jsonEncode`.
+/// value) is the caller's, exactly like hand-writing JSON. Numbers:
+/// [JsonWriter.writeInt] and [JsonWriter.writeDouble] are byte-identical to
+/// `jsonEncode` for finite values — so `5` and `5.0` are the caller's choice,
+/// as with `jsonEncode`.
 library;
 
 import 'dart:convert';
+import 'dart:typed_data';
 
-import 'package:nitro/nitro.dart';
+const _quote = 0x22;
+const _backslash = 0x5c;
+const _comma = 0x2c;
+const _hexDigits = '0123456789abcdef';
 
-import '../nitro_server.native.dart';
-
-// The writer and every byte buffer are native handles from the engine bridge
-// (`NitroServerNative.json*`): owned handles free themselves on GC, and the
-// per-token calls are `@nitroFast` leaf calls over memory reused across calls.
-final NitroServerNative _n = NitroServerNative.engine;
-
-void _freeBuffer(NativeHandle<Uint8>? h) {
-  if (h != null) _n.jsonFreeBuffer(h);
+/// Writes [c] (a control character, `"` or `\`) escaped at [out]`[j]`;
+/// returns the index after it.
+int _escapeByte(Uint8List out, int j, int c) {
+  out[j++] = _backslash;
+  switch (c) {
+    case _quote:
+      out[j++] = _quote;
+    case _backslash:
+      out[j++] = _backslash;
+    case 0x08:
+      out[j++] = 0x62; // \b
+    case 0x0c:
+      out[j++] = 0x66; // \f
+    case 0x0a:
+      out[j++] = 0x6e; // \n
+    case 0x0d:
+      out[j++] = 0x72; // \r
+    case 0x09:
+      out[j++] = 0x74; // \t
+    default: // other control chars < 0x20 -> \u00XX
+      out[j++] = 0x75; // u
+      out[j++] = 0x30; // 0
+      out[j++] = 0x30; // 0
+      out[j++] = _hexDigits.codeUnitAt(c >> 4);
+      out[j++] = _hexDigits.codeUnitAt(c & 0xf);
+  }
+  return j;
 }
 
-// A view of [h]'s memory typed for the untyped (`NativeHandle<Void>`) params.
-NativeHandle<Void> _voidView(NativeHandle<Uint8> h) =>
-    NativeHandle<Void>(h.pointer.cast());
-
-/// A key or string value marshaled to native memory once, so a hot writer can
-/// emit it every request without re-encoding. Create tokens for the fixed
-/// strings in a response's schema (its keys, and any constant values) at
-/// startup and reuse them; the writer's [JsonWriter.key] /
-/// [JsonWriter.writeString] pay a `utf8.encode` + copy on every call, which
-/// dominates for value-light, key-heavy JSON.
-final class JsonToken implements Finalizable {
-  /// Marshals [value]'s UTF-8 bytes into native memory (freed when this token
-  /// is garbage-collected).
-  JsonToken(String value) : this._(utf8.encode(value));
-
-  JsonToken._(Uint8List bytes)
-    : length = bytes.length,
-      handle = _n.jsonAlloc(bytes.length) {
-    _finalizer.attach(this, handle);
-    if (bytes.isNotEmpty) pointer.asTypedList(bytes.length).setAll(0, bytes);
+/// The JSON string token `"<escaped>"` for UTF-8 [bytes], then [tail].
+Uint8List _quoted(Uint8List bytes, List<int> tail) {
+  final out = Uint8List(bytes.length * 6 + 2 + tail.length);
+  var j = 0;
+  out[j++] = _quote;
+  for (final c in bytes) {
+    if (c < 0x20 || c == _quote || c == _backslash) {
+      j = _escapeByte(out, j, c);
+    } else {
+      out[j++] =
+          c; // UTF-8 bytes >= 0x80 copy as-is (JSON does not escape them)
+    }
   }
+  out[j++] = _quote;
+  for (final c in tail) {
+    out[j++] = c;
+  }
+  return Uint8List.sublistView(out, 0, j);
+}
 
-  /// Native handle to the token's bytes (internal to [JsonWriter]); freed when
-  /// the token is garbage-collected.
-  final NativeHandle<Uint8> handle;
+/// A key or string value encoded once, so a hot writer can emit it every
+/// request without re-encoding. Create tokens for the fixed strings in a
+/// response's schema (its keys, and any constant values) at startup and reuse
+/// them; [JsonWriter.key] / [JsonWriter.writeString] encode and escape on
+/// every call.
+final class JsonToken {
+  /// Encodes [value] to UTF-8.
+  JsonToken(String value) : bytes = utf8.encode(value);
 
-  /// Native pointer to the token's bytes (internal to [JsonWriter]).
-  Pointer<Uint8> get pointer => handle.pointer;
+  /// The token's UTF-8 bytes, as [JsonWriter.writeTemplatedArray] writes them.
+  final Uint8List bytes;
 
   /// Byte length of the token.
-  final int length;
+  int get length => bytes.length;
 
-  static final _finalizer = Finalizer<NativeHandle<Uint8>>(_n.jsonFreeBuffer);
+  // What [JsonWriter.keyToken] and [JsonWriter.writeStringToken] write.
+  late final Uint8List _asKey = _quoted(bytes, const [0x3a]); // "…":
+  late final Uint8List _asString = _quoted(bytes, const []); // "…"
 }
 
 /// A varying numeric column for [JsonWriter.writeTemplatedArray]. Each row's
@@ -110,57 +136,204 @@ final class DoubleColumn extends JsonColumn {
   int get length => values.length;
 }
 
-/// Builds a JSON document straight into a native byte buffer. Create one per
-/// hot handler and reuse it via [reset], or use [ResponseContext.jsonWriter].
-/// Call [dispose] to release native memory (a finalizer reclaims it if you
-/// forget).
-final class JsonWriter implements Finalizable {
-  JsonWriter() : _w = _n.jsonCreate() {
-    _finalizer.attach(this, _w, detach: this);
-    _growScratch(64);
-  }
-
-  final NativeHandle<Void> _w;
-  NativeHandle<Uint8>? _scratchHandle;
-  Pointer<Uint8> _scratch = nullptr;
-  int _scratchCap = 0;
+/// Builds a JSON document in a reused byte buffer. Create one per hot handler
+/// and reuse it via [reset], or use [ResponseContext.jsonWriter].
+final class JsonWriter {
+  Uint8List _buf = Uint8List(256);
+  int _len = 0;
+  bool _needComma = false;
   bool _disposed = false;
 
-  static final _finalizer = Finalizer<NativeHandle<Void>>(_n.jsonFree);
-
   /// Clears the buffer so the writer can serialize the next document.
-  void reset() => _n.jsonReset(_w);
-
-  void beginObject() => _n.jsonBeginObject(_w);
-  void endObject() => _n.jsonEndObject(_w);
-  void beginArray() => _n.jsonBeginArray(_w);
-  void endArray() => _n.jsonEndArray(_w);
-
-  /// Writes an object key (the value follows). UTF-8 and JSON-escaped. Pays a
-  /// `utf8.encode` + copy per call; use [keyToken] in hot loops.
-  void key(String name) {
-    final n = _marshal(name); // may grow (replace) the scratch
-    _n.jsonKey(_w, _scratchHandle!, n);
+  void reset() {
+    _len = 0;
+    _needComma = false;
   }
 
-  /// Writes a pre-marshaled object key (the value follows). No re-encoding.
-  void keyToken(JsonToken name) => _n.jsonKey(_w, name.handle, name.length);
+  // Room for [n] more bytes and the comma that may precede them.
+  @pragma('vm:prefer-inline')
+  void _room(int n) {
+    if (_len + n + 1 > _buf.length) _grow(_len + n + 1);
+  }
 
-  /// Writes a pre-marshaled string value. No re-encoding.
-  void writeStringToken(JsonToken value) =>
-      _n.jsonString(_w, value.handle, value.length);
+  void _grow(int need) {
+    var cap = _buf.length < 128 ? 256 : _buf.length * 2;
+    while (cap < need) {
+      cap *= 2;
+    }
+    _buf = Uint8List(cap)..setRange(0, _len, _buf);
+  }
+
+  // The comma between two values of an array or two members of an object.
+  @pragma('vm:prefer-inline')
+  void _sep() {
+    if (_needComma) _buf[_len++] = _comma;
+  }
+
+  // Appends [bytes]; the caller made room. A short run is copied in a loop
+  // (cheaper than a `setRange` call for the few bytes of a key).
+  void _put(Uint8List bytes) {
+    final n = bytes.length;
+    var j = _len;
+    if (n <= 32) {
+      final out = _buf;
+      for (var i = 0; i < n; i++) {
+        out[j++] = bytes[i];
+      }
+    } else {
+      _buf.setRange(j, j + n, bytes);
+      j += n;
+    }
+    _len = j;
+  }
+
+  void beginObject() {
+    _room(1);
+    _sep();
+    _buf[_len++] = 0x7b; // {
+    _needComma = false;
+  }
+
+  void endObject() {
+    _room(1);
+    _buf[_len++] = 0x7d; // }
+    _needComma = true;
+  }
+
+  void beginArray() {
+    _room(1);
+    _sep();
+    _buf[_len++] = 0x5b; // [
+    _needComma = false;
+  }
+
+  void endArray() {
+    _room(1);
+    _buf[_len++] = 0x5d; // ]
+    _needComma = true;
+  }
+
+  /// Writes an object key (the value follows). UTF-8 and JSON-escaped. Encodes
+  /// and escapes on every call; use [keyToken] in hot loops.
+  void key(String name) {
+    _string(name);
+    _buf[_len++] = 0x3a; // :
+    _needComma = false;
+  }
+
+  /// Writes a pre-encoded object key (the value follows). No re-encoding.
+  void keyToken(JsonToken name) {
+    final bytes = name._asKey;
+    _room(bytes.length);
+    _sep();
+    _put(bytes);
+    _needComma = false;
+  }
+
+  /// Writes a pre-encoded string value. No re-encoding.
+  void writeStringToken(JsonToken value) {
+    final bytes = value._asString;
+    _room(bytes.length);
+    _sep();
+    _put(bytes);
+    _needComma = true;
+  }
 
   /// Writes an integer value.
-  void writeInt(int value) => _n.jsonInt(_w, value);
+  void writeInt(int value) {
+    _room(20);
+    _sep();
+    _int(value);
+    _needComma = true;
+  }
 
-  /// Writes a double value, rendered natively byte-identically to `jsonEncode`
-  /// (Dart's `double.toString()` shape). Throws for non-finite values, as
-  /// `jsonEncode` does.
+  // The digits of [value]; the caller made room for 20 bytes.
+  void _int(int value) {
+    final out = _buf;
+    var j = _len;
+    var v = value;
+    if (v < 0) {
+      out[j++] = 0x2d; // -
+      // The smallest int has no positive counterpart: its last digit goes
+      // first, by hand.
+      if (v == -9223372036854775808) {
+        _len = j;
+        _int(922337203685477580);
+        _buf[_len++] = 0x38; // 8
+        return;
+      }
+      v = -v;
+    }
+    var digits = 1;
+    for (var t = v; t >= 10; t ~/= 10) {
+      digits++;
+    }
+    j += digits;
+    _len = j;
+    do {
+      out[--j] = 0x30 + v % 10;
+      v ~/= 10;
+    } while (v != 0);
+  }
+
+  /// Writes a double value, as `jsonEncode` does (Dart's `double.toString()`
+  /// shape). Throws for non-finite values, as `jsonEncode` does.
   void writeDouble(double value) {
     if (!value.isFinite) {
       throw ArgumentError.value(value, 'value', 'not a finite JSON number');
     }
-    _n.jsonDouble(_w, value);
+    _room(26);
+    _sep();
+    _double(value);
+    _needComma = true;
+  }
+
+  // A finite [value]; the caller made room for 26 bytes.
+  void _double(double value) {
+    // A whole number an int holds exactly: its digits, then `.0`.
+    if (value == value.truncateToDouble() &&
+        value > -9007199254740992.0 &&
+        value < 9007199254740992.0) {
+      if (value == 0 && value.isNegative) _buf[_len++] = 0x2d; // -0.0
+      _int(value.toInt());
+      _buf[_len++] = 0x2e; // .
+      _buf[_len++] = 0x30; // 0
+      return;
+    }
+    // Up to three decimals (a price, a score, a ratio): the digits of
+    // value × 1000. Dividing them back proves that decimal is the one this
+    // double is nearest to, and no shorter one can be: it is what toString()
+    // prints.
+    final scaled = (value * 1000).roundToDouble();
+    if (scaled / 1000 == value &&
+        scaled > -9007199254740992.0 &&
+        scaled < 9007199254740992.0 &&
+        (value >= 0.001 || value <= -0.001)) {
+      var k = scaled.toInt();
+      if (k < 0) {
+        _buf[_len++] = 0x2d; // -
+        k = -k;
+      }
+      _int(k ~/ 1000);
+      final thousandths = k % 1000;
+      final out = _buf;
+      var j = _len;
+      out[j++] = 0x2e; // .
+      out[j++] = 0x30 + thousandths ~/ 100;
+      if (thousandths % 100 != 0) {
+        out[j++] = 0x30 + thousandths ~/ 10 % 10;
+        if (thousandths % 10 != 0) out[j++] = 0x30 + thousandths % 10;
+      }
+      _len = j;
+      return;
+    }
+    final text = value.toString(); // at most 24 characters, all ASCII
+    final out = _buf;
+    var j = _len;
+    for (var i = 0; i < text.length; i++) {
+      out[j++] = text.codeUnitAt(i);
+    }
+    _len = j;
   }
 
   /// Writes a `num` as an integer or a double, matching its runtime type.
@@ -169,14 +342,57 @@ final class JsonWriter implements Finalizable {
 
   /// Writes a string value. UTF-8 and JSON-escaped.
   void writeString(String value) {
-    // Win ②: escape+encode in one Dart pass, then memcpy via jw_raw — the
-    // native side no longer re-scans every byte to escape (jw_string).
-    final n = _marshalEscaped(value); // may grow (replace) the scratch
-    _n.jsonRaw(_w, _scratchHandle!, n);
+    _string(value);
+    _needComma = true;
   }
 
-  void writeBool(bool value) => _n.jsonBool(_w, value);
-  void writeNull() => _n.jsonNull(_w);
+  // The string token `"<escaped>"` for [s], after the comma it may need: one
+  // pass that escapes and encodes. The first non-ASCII code unit starts over
+  // through `utf8.encode`; the bytes are the same either way.
+  void _string(String s) {
+    final n = s.length;
+    _room(n * 6 + 3); // every char as \u00XX, two quotes, a key's colon
+    _sep();
+    final out = _buf;
+    final start = _len;
+    var j = start;
+    out[j++] = _quote;
+    for (var i = 0; i < n; i++) {
+      final c = s.codeUnitAt(i);
+      if (c >= 0x80) {
+        final quoted = _quoted(utf8.encode(s), const []);
+        _len = start;
+        _room(quoted.length + 1);
+        _put(quoted);
+        return;
+      }
+      if (c < 0x20 || c == _quote || c == _backslash) {
+        j = _escapeByte(out, j, c);
+      } else {
+        out[j++] = c;
+      }
+    }
+    out[j++] = _quote;
+    _len = j;
+  }
+
+  void writeBool(bool value) {
+    _room(5);
+    _sep();
+    _put(value ? _true : _false);
+    _needComma = true;
+  }
+
+  void writeNull() {
+    _room(4);
+    _sep();
+    _put(_null);
+    _needComma = true;
+  }
+
+  static final _true = utf8.encode('true');
+  static final _false = utf8.encode('false');
+  static final _null = utf8.encode('null');
 
   /// Serializes an arbitrary JSON [value] (`Map`, `List`, `String`, `int`,
   /// `double`, `bool`, `null`) by walking it and driving the writer directly —
@@ -223,31 +439,22 @@ final class JsonWriter implements Finalizable {
   /// Writes already-encoded JSON [fragment] verbatim as one value (e.g. a
   /// cached sub-document). The caller guarantees it is valid JSON.
   void writeRaw(String fragment) {
-    final n = _marshal(fragment); // may grow (replace) the scratch
-    _n.jsonRaw(_w, _scratchHandle!, n);
+    final bytes = utf8.encode(fragment);
+    _room(bytes.length);
+    _sep();
+    _put(bytes);
+    _needComma = true;
   }
 
-  // Reused scratch for writeTemplatedArray's native argument arrays: the k+1
-  // segment (pointer, length) pairs, the k column type tags and data pointers,
-  // and one buffer holding every column's values back to back.
-  NativeHandle<Uint8>? _segPtrs;
-  NativeHandle<Uint8>? _segLens;
-  int _segCap = 0;
-  NativeHandle<Uint8>? _colTypes;
-  NativeHandle<Uint8>? _colData;
-  int _colCap = 0;
-  NativeHandle<Uint8>? _colBuf;
-  int _colBufCap = 0;
-
-  /// Writes a JSON array of records built from a fixed template, in one native
-  /// call — the engine runs the whole loop, so a hot handler pays no per-token
-  /// method call or FFI crossing. For a fixed-schema array whose only varying
-  /// fields are numeric (the common `[{id, ...metrics}, …]` response), this is
-  /// the fast path; the token-by-token methods stay for irregular shapes.
+  /// Writes a JSON array of records built from a fixed template: the constant
+  /// bytes of a record are copied, never re-encoded. For a fixed-schema array
+  /// whose only varying fields are numeric (the common
+  /// `[{id, ...metrics}, …]` response), this is the fast path; the
+  /// token-by-token methods stay for irregular shapes.
   ///
   /// [segments] are the constant bytes around and between the varying values —
-  /// interned [JsonToken]s built once. [columns] are the varying numeric
-  /// fields ([IntColumn]/[DoubleColumn]); the array holds `columns.first.length`
+  /// [JsonToken]s built once. [columns] are the varying numeric fields
+  /// ([IntColumn]/[DoubleColumn]); the array holds `columns.first.length`
   /// records, and each record is
   /// `segments[0] col[0][i] segments[1] col[1][i] … columns.last[i] segments[last]`.
   /// There must be exactly one more segment than columns, and every column the
@@ -268,100 +475,63 @@ final class JsonWriter implements Finalizable {
       );
     }
     final n = k == 0 ? 0 : columns.first.length;
-    if (k + 1 > _segCap) {
-      _freeBuffer(_segPtrs);
-      _freeBuffer(_segLens);
-      _segPtrs = _n.jsonAlloc((k + 1) * sizeOf<Pointer<Uint8>>());
-      _segLens = _n.jsonAlloc((k + 1) * sizeOf<Int32>());
-      _segCap = k + 1;
-    }
-    if (k > _colCap) {
-      _freeBuffer(_colTypes);
-      _freeBuffer(_colData);
-      _colTypes = _n.jsonAlloc(k);
-      _colData = _n.jsonAlloc(k * sizeOf<Pointer<Void>>());
-      _colCap = k;
-    }
-    final need = k * n * 8;
-    if (need > _colBufCap) {
-      _freeBuffer(_colBuf);
-      _colBuf = _n.jsonAlloc(need);
-      _colBufCap = need;
-    }
-    final segPtrs = _segPtrs!.pointer.cast<Pointer<Uint8>>();
-    final segLens = _segLens!.pointer.cast<Int32>();
-    final colTypes = _colTypes!.pointer;
-    final colData = _colData!.pointer.cast<Pointer<Void>>();
-    final colBuf = _colBuf!.pointer;
+    var record = segments[k].length + 1; // its bytes at their widest
     for (var c = 0; c < k; c++) {
-      segPtrs[c] = segments[c].pointer;
-      segLens[c] = segments[c].length;
-      final col = columns[c];
-      if (col.length != n) {
+      if (columns[c].length != n) {
         throw ArgumentError(
           'every column must be the same length '
-          '(column $c has ${col.length}, expected $n)',
+          '(column $c has ${columns[c].length}, expected $n)',
         );
       }
-      final slice = Pointer<Uint8>.fromAddress(colBuf.address + c * n * 8);
-      colData[c] = slice.cast();
-      switch (col) {
-        case IntColumn():
-          colTypes[c] = 0;
-          slice.cast<Int64>().asTypedList(n).setAll(0, col.values);
-        case DoubleColumn():
-          colTypes[c] = 1;
-          slice.cast<Double>().asTypedList(n).setAll(0, col.values);
-      }
+      record += segments[c].length + 26;
     }
-    segPtrs[k] = segments[k].pointer;
-    segLens[k] = segments[k].length;
-    _n.jsonEmitTemplate(
-      _w,
-      n,
-      k,
-      _voidView(_segPtrs!),
-      _voidView(_segLens!),
-      _colTypes!,
-      _voidView(_colData!),
-    );
+    _room(2 + n * record);
+    _sep();
+    _buf[_len++] = 0x5b; // [
+    for (var row = 0; row < n; row++) {
+      if (row != 0) _buf[_len++] = _comma;
+      for (var c = 0; c < k; c++) {
+        _put(segments[c].bytes);
+        switch (columns[c]) {
+          case IntColumn(:final values):
+            _int(values[row]);
+          case DoubleColumn(:final values):
+            final value = values[row];
+            if (!value.isFinite) {
+              throw ArgumentError.value(value, 'columns[$c][$row]');
+            }
+            _double(value);
+        }
+      }
+      _put(segments[k].bytes);
+    }
+    _buf[_len++] = 0x5d; // ]
+    _needComma = true;
   }
 
-  /// The bytes written so far, copied into a Dart-owned list.
-  Uint8List toBytes() {
-    final n = _n.jsonLength(_w);
-    return Uint8List.fromList(_n.jsonBytes(_w).pointer.asTypedList(n));
-  }
+  /// The bytes written so far, copied.
+  Uint8List toBytes() => Uint8List.fromList(bytesView);
 
-  /// The native buffer pointer + byte length, for answering straight from the
-  /// writer (win ③) — the engine reads these synchronously in `respond`,
-  /// skipping [toBytes]'s writer→Dart copy and the answerer's stage copy. Valid
-  /// until the next [reset]/[dispose]; the caller must not dispose the writer
-  /// before the (synchronous) respond returns.
-  Pointer<Uint8> get nativeBufferPointer => _n.jsonBytes(_w).pointer;
-  int get byteLength => _n.jsonLength(_w);
+  /// The bytes written so far, in place: valid until the next write, [reset]
+  /// or [release].
+  Uint8List get bytesView => Uint8List.sublistView(_buf, 0, _len);
 
-  /// Releases native memory. Idempotent; the writer must not be used after.
+  /// Number of bytes written so far.
+  int get byteLength => _len;
+
+  /// Drops the buffer. Idempotent; the writer must not be used after.
   void dispose() {
-    if (_disposed) return;
     _disposed = true;
-    _freeBuffer(_scratchHandle);
-    _freeBuffer(_segPtrs);
-    _freeBuffer(_segLens);
-    _freeBuffer(_colTypes);
-    _freeBuffer(_colData);
-    _freeBuffer(_colBuf);
-    _finalizer.detach(this);
-    _n.jsonFree(_w);
+    _buf = Uint8List(0);
+    _len = 0;
   }
 
   // ── Pooling (hot response path) ────────────────────────────────────────────
-  // Per-isolate free-list so `ResponseContext.jsonWriter` reuses a native writer
-  // buffer across requests. A fresh jwNew/jwFree per request churned the native
-  // allocator (it kept the freed pages), climbing RSS into the GBs under
-  // sustained large-response load. The pool caps LIVE writers at [_poolMax];
-  // a burst past it disposes the extras. Statics are per-isolate (no race), and
-  // a checked-out writer is off the list until [release].
+  // Per-isolate free-list so `ResponseContext.jsonWriter` reuses a writer's
+  // buffer across requests instead of allocating one per response. The pool
+  // caps LIVE writers at [_poolMax]; a burst past it disposes the extras.
+  // Statics are per-isolate (no race), and a checked-out writer is off the
+  // list until [release].
   static final List<JsonWriter> _pool = <JsonWriter>[];
   static const int _poolMax = 256;
   bool _pooled = false; // in the free-list — guards a double [release]
@@ -388,120 +558,5 @@ final class JsonWriter implements Finalizable {
     } else {
       dispose();
     }
-  }
-
-  // Copies [s]'s UTF-8 bytes into a reused native scratch buffer and returns
-  // the length: the native calls read the scratch, and Dart lists
-  // have no stable one without a copy.
-  // ASCII fast path: 1 byte per code unit, written straight into the native
-  // scratch — no intermediate Dart list and no second copy (~3-4x faster than
-  // utf8.encode + setAll for ASCII, the common case for JSON keys/values). The
-  // first non-ASCII code unit falls back to full UTF-8; bytes are identical
-  // either way. (The native key/string/raw fns escape + append, so _marshal
-  // only has to land the UTF-8 bytes in the scratch.)
-  int _marshal(String s) {
-    final n = s.length;
-    if (n > _scratchCap) _growScratch(n);
-    if (n != 0) {
-      final out = _scratch.asTypedList(_scratchCap);
-      for (var i = 0; i < n; i++) {
-        final c = s.codeUnitAt(i);
-        if (c >= 0x80) return _marshalUtf8(s);
-        out[i] = c;
-      }
-    }
-    return n;
-  }
-
-  int _marshalUtf8(String s) {
-    final bytes = utf8.encode(s);
-    if (bytes.length > _scratchCap) _growScratch(bytes.length);
-    if (bytes.isNotEmpty) _scratch.asTypedList(bytes.length).setAll(0, bytes);
-    return bytes.length;
-  }
-
-  void _growScratch(int need) {
-    _freeBuffer(_scratchHandle);
-    final handle = _n.jsonAlloc(need);
-    _scratchHandle = handle;
-    _scratch = handle.pointer;
-    _scratchCap = need;
-  }
-
-  static const _hexDigits = '0123456789abcdef';
-
-  // Win ②: escape + UTF-8-encode [s] into the scratch as a complete JSON string
-  // token `"<escaped>"` in one Dart pass, so the native side only has to memcpy
-  // it in (`jw_raw`) instead of re-scanning every byte to escape (`jw_string`
-  // -> writeEscaped). One scalar pass over the data instead of two. ASCII fast
-  // path copies a byte per code unit; the first non-ASCII unit re-does it via
-  // UTF-8. Bytes are identical to the native escaper either way.
-  int _marshalEscaped(String s) {
-    final n = s.length;
-    // ponytail: worst case every char -> \u00XX (6B) + 2 quotes; transient and
-    // reused, grown only when a longer string arrives. Swap for a per-char
-    // grow-check if scratch memory on huge strings ever matters.
-    final cap = n * 6 + 2;
-    if (cap > _scratchCap) _growScratch(cap);
-    final out = _scratch.asTypedList(_scratchCap);
-    var j = 0;
-    out[j++] = 0x22; // "
-    for (var i = 0; i < n; i++) {
-      final c = s.codeUnitAt(i);
-      if (c >= 0x80) return _marshalEscapedUtf8(s);
-      if (c < 0x20 || c == 0x22 || c == 0x5c) {
-        j = _escapeByte(out, j, c);
-      } else {
-        out[j++] = c;
-      }
-    }
-    out[j++] = 0x22; // "
-    return j;
-  }
-
-  int _marshalEscapedUtf8(String s) {
-    final bytes = utf8.encode(s);
-    final cap = bytes.length * 6 + 2;
-    if (cap > _scratchCap) _growScratch(cap);
-    final out = _scratch.asTypedList(_scratchCap);
-    var j = 0;
-    out[j++] = 0x22;
-    for (final c in bytes) {
-      if (c < 0x20 || c == 0x22 || c == 0x5c) {
-        j = _escapeByte(out, j, c);
-      } else {
-        out[j++] =
-            c; // >= 0x80 UTF-8 bytes copy as-is (JSON does not escape them)
-      }
-    }
-    out[j++] = 0x22;
-    return j;
-  }
-
-  int _escapeByte(Uint8List out, int j, int c) {
-    out[j++] = 0x5c; // backslash
-    switch (c) {
-      case 0x22:
-        out[j++] = 0x22;
-      case 0x5c:
-        out[j++] = 0x5c;
-      case 0x08:
-        out[j++] = 0x62; // \b
-      case 0x0c:
-        out[j++] = 0x66; // \f
-      case 0x0a:
-        out[j++] = 0x6e; // \n
-      case 0x0d:
-        out[j++] = 0x72; // \r
-      case 0x09:
-        out[j++] = 0x74; // \t
-      default: // other control chars < 0x20 -> \u00XX
-        out[j++] = 0x75; // u
-        out[j++] = 0x30; // 0
-        out[j++] = 0x30; // 0
-        out[j++] = _hexDigits.codeUnitAt(c >> 4);
-        out[j++] = _hexDigits.codeUnitAt(c & 0xf);
-    }
-    return j;
   }
 }

@@ -73,7 +73,15 @@ class Http2Session final : public ProtocolSession {
   /// moved into per-stream state that lives until the data provider hits EOF.
   /// A no-op if the stream was already closed/reset, or after [stop].
   void respond(int64_t requestId, int status, const std::vector<Header>& headers,
-               std::string body) override;
+               std::string body) override {
+    if (submit(requestId, status, headers, std::move(body))) pump();
+  }
+
+  /// [respond] without the flush, for a caller that answers several streams
+  /// and pumps once: their frames then leave in one write. False when there
+  /// was nothing to answer.
+  bool submit(int64_t requestId, int status, const std::vector<Header>& headers,
+              std::string body);
 
   /// Marks the session shutting down: [feed] and [respond] become no-ops. The
   /// reactor calls this on drain/teardown so a late answer (or stray inbound
@@ -165,6 +173,8 @@ class Http2Session final : public ProtocolSession {
   Emitter* emitter_;
   const Router& router_;
   WriteSink sink_;
+  std::string out_;  // the frames of one pump(), handed to the sink together
+  Clock::time_point now_{};  // taken once per feed()
   std::string clientIp_;
   int64_t maxBodyBytes_ = -1;  // request body cap; <= 0 = unlimited
   IdAllocator allocId_;        // empty => use the per-session nextId_

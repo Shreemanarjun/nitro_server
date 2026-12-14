@@ -61,16 +61,16 @@ RUN cp build.yaml /tmp/build.yaml.bak && cp lib/src/nitro_server.g.dart /tmp/g.n
     cp /tmp/build.yaml.bak build.yaml && cp /tmp/g.native.bak lib/src/nitro_server.g.dart
 
 # 3b. Optional A/B baseline (`run.sh --base <ref>`): the tree at <ref>, exported
-# into benchmark/blackbox/base/, built exactly like step 1+3 and served as
-# `nitro-base`, so two nitro builds are measured interleaved in ONE run.
+# into benchmark/blackbox/base/, built exactly like step 1+2 (its own engine,
+# bundled as a code asset) and served as `nitro-base`, so two nitro builds are
+# measured interleaved in ONE run.
 ARG BASE_REF=""
 ENV BASE_REF="$BASE_REF"
 RUN if [ -f benchmark/blackbox/base/pubspec.yaml ]; then set -e; cd benchmark/blackbox/base; \
       rm -f pubspec.lock; python3 /app/benchmark/blackbox/fix_pubspec.py; dart pub get; \
       cmake -S src -B build/lib $ENGINE_FLAGS && cmake --build build/lib --parallel; \
-      sed -i '/options:/d; /native_assets: true/d' build.yaml; dart run build_runner build; \
-      dart compile exe benchmark/compare.dart -o /app/compare_dylib_base; \
-      cp build/lib/libnitro_server.so /app/libnitro_server_base.so; fi
+      dart run build_runner build; \
+      dart build cli -t benchmark/compare.dart -o /app/base_cli; fi
 
 # 4a. ion_web server (its own package, so ion_web never enters nitro_server's
 # dependency graph): AOT, same routes and bytes as the other sides.

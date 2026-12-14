@@ -1,7 +1,101 @@
-# Benchmark: `nitro_server` vs `shelf` vs `dart:io HttpServer`
+# Benchmarks
 
-`compare.dart` serves the same routes from all three servers and drives
-them with the same client, in interleaved rounds (A/B/C, A/B/C). Every
+Two harnesses live here:
+
+- **[`blackbox/`](blackbox/)**: every framework is an opaque HTTP server in
+  one pinned Linux container, driven by `oha` from other cores. This is the
+  home of every cross-framework number (rules: [`BENCHMARKING.md`](BENCHMARKING.md)).
+- **`compare.dart`**: nitro, shelf and `dart:io` in one process with an
+  in-process driver. It covers what `oha` cannot drive: files, SSE,
+  WebSocket, `Connection: close`.
+
+## All frameworks (blackbox)
+
+`nitro_server` 1.1.0 against dox_core, Go, Node, ion_web, dart:io and shelf.
+2026-12-09, Linux container on Apple Silicon, every server on the same 2
+pinned cores, `oha` on 2 others, 64 keep-alive connections, 10 s per route,
+5 interleaved reps (order reversed on even reps), medians, every response
+checked byte for byte.
+
+| framework | configuration |
+|-----------|---------------|
+| nitro | `nitro_server` 1.1.0, `isolates: 2`: each isolate runs the socket loop of its own connections (the default for more than one isolate) |
+| nitro (engine threads) | the same binary with `io: ServerIo.engineThreads` |
+| dox | `dox_core` 3.2.13 on `dox_http_native` (Rust HTTP server, handlers in Dart), 2 isolates |
+| go | `net/http`, `GOMAXPROCS=2` |
+| node | `http` + `cluster`, 2 workers |
+| ion_web | `ion_web` 0.1.2 + `ion_router` 0.1.1, 2 isolates |
+| dart:io | `HttpServer`, 2 isolates (`SO_REUSEPORT`) |
+| shelf | `shelf_io.serve`, 2 isolates |
+
+Throughput (req/s; **bold** = fastest, within 2%):
+
+| route | nitro | dox | nitro (engine threads) | go | node | ion_web | dart:io | shelf |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| `/hello` | **302k** | **298k** | 183k | 151k | 79.9k | 76.2k | 63.0k | 46.0k |
+| `/json` | **299k** | **297k** | 185k | 151k | 80.7k | 88.0k | 61.5k | 45.7k |
+| `/users/42` | **293k** | **288k** | 185k | 149k | 79.4k | 89.7k | 62.1k | 44.9k |
+| `/q?a=1&b=two` | **284k** | 262k | 173k | 146k | 71.9k | 90.3k | 57.8k | 42.7k |
+| `/files/x` | **303k** | 276k | 185k | 149k | 79.1k | 97.4k | 61.0k | 45.3k |
+| `/mw` | **298k** | **297k** | 191k | 150k | 81.4k | 100k | 62.2k | 46.5k |
+| `/static`¹ | **302k** | 294k | **301k** | 149k | 80.8k | 101k | 62.9k | 45.6k |
+| `/work`² | **29.6k** | 19.2k | 23.7k | 19.6k | **30.2k** | 15.6k | 5.3k | 5.0k |
+| `POST /echo` (4 KiB) | **221k** | 113k | 102k | 80.5k | 61.9k | 58.9k | 50.8k | 38.3k |
+
+¹ nitro answers `/static` from the engine (`getStatic`); the others run a handler.
+² every framework encodes the 200 records on each request.
+
+p99 latency (ms; **bold** = lowest, within 5%):
+
+| route | nitro | dox | nitro (engine threads) | go | node | ion_web | dart:io | shelf |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| `/hello` | 0.50 | **0.46** | 0.76 | 1.38 | 1.76 | 3.57 | 1.65 | 3.53 |
+| `/users/42` | 0.55 | **0.48** | 0.78 | 1.40 | 1.66 | 1.80 | 1.67 | 3.42 |
+| `/work` | **4.39** | **4.48** | 5.26 | 13.99 | 5.14 | 6.69 | 15.14 | 15.37 |
+| `POST /echo` (4 KiB) | **0.66** | 0.97 | 2.47 | 2.56 | 2.08 | 4.02 | 3.60 | 2.93 |
+
+Peak memory over the whole run:
+
+| | nitro | dox | nitro (engine threads) | go | node | ion_web | dart:io | shelf |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| peak RSS | 49 MB | 48 MB | 50 MB | 12 MB | 280 MB | 76 MB | 56 MB | 52 MB |
+
+How to read it:
+
+- **About 300k req/s is the load generator's ceiling** on its two cores.
+  nitro and dox both reach it on the light routes, so this table shows a tie
+  there, not a ranking. With one server core and three for the generator
+  (no ceiling) the two compare like this (5 reps of 8 s):
+
+| route | nitro | dox | |
+|---|--:|--:|--:|
+| `/hello` | 173k, p99 0.58 ms | 181k, p99 0.69 ms | 0.95× |
+| `/users/42` | 159k, p99 0.63 ms | 166k, p99 0.75 ms | 0.96× |
+| `/q?a=1&b=two` | 154k, p99 0.65 ms | 149k, p99 0.83 ms | 1.03× |
+| `/work` | 15.3k, p99 4.64 ms | 10.0k, p99 10.11 ms | 1.53× |
+| `POST /echo` (4 KiB) | 114k, p99 0.86 ms | 58.9k, p99 1.66 ms | 1.93× |
+
+  How those numbers were reached, step by step:
+  [`blackbox/ANALYSIS-dox.md`](blackbox/ANALYSIS-dox.md).
+- nitro's engine threads are the model before 1.1.0 (and still the default
+  for a single isolate): each request hops from an engine thread to an
+  isolate and back.
+- Full report of this run (every route, p50/p90/p95/p99, validation):
+  [`blackbox/REPORT.md`](blackbox/REPORT.md). The first dox comparison, from
+  before isolate-driven I/O: [`blackbox/REPORT-dox.md`](blackbox/REPORT-dox.md).
+  ion_web's parity notes: [`blackbox/REPORT-ion.md`](blackbox/REPORT-ion.md).
+
+Rerun:
+
+```sh
+benchmark/blackbox/run.sh --cpus 0-3 --mem 4g --reps 5 --duration 10s \
+  --frameworks "nitro-native nitro-threads go node dartio shelf ion dox"
+```
+
+## In-process driver: `compare.dart`
+
+`compare.dart` serves the same routes from nitro, shelf and `dart:io` and
+drives them with the same client, in interleaved rounds (A/B/C, A/B/C). Every
 case asserts exact status and bytes.
 
 - Sequential latency: one client isolate, `package:benchmark_harness`
@@ -75,8 +169,10 @@ dart compile exe benchmark/compare.dart -o build/benchmark/compare
 
 ## Results
 
-Apple M1 Pro, loopback, AOT. Keep-alive: 64 connections from 4 client
-isolates, 3 s of load per case, second of two rounds.
+Measured in October 2026 with nitro_server 1.0.0 and not rerun for 1.1.0: a
+single-isolate server, which is what this driver starts, keeps the engine's
+threads in 1.1.0. Apple M1 Pro, loopback, AOT. Keep-alive: 64 connections
+from 4 client isolates, 3 s of load per case, second of two rounds.
 
 | Route | Server | seq p50 µs | seq p99 µs | load p50 µs | load p99 µs | req/s @64 |
 |-------|--------|-----------:|-----------:|------------:|------------:|----------:|
@@ -162,10 +258,8 @@ Additional measurements (`--quick --raw`, 32 connections):
 | `/work`, 4 isolates | 10,929 | 11,298 | 3,058 |
 | `/file` | 24,627 | 11,827 | 10,865 |
 
-**Engine-served fast path (`getStatic`) and the Go/Node comparison** live in the
-reproducible blackbox harness ([`blackbox/`](blackbox/), run `blackbox/run.sh`) —
-the single home for cross-framework results; methodology in
-[`BENCHMARKING.md`](BENCHMARKING.md).
+The engine-served fast path (`getStatic`) and every other framework are in
+the blackbox table at the top.
 
 WebSocket echo (keep-alive, one message per round trip; shelf has no
 WebSocket):

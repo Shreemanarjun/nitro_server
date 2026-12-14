@@ -881,20 +881,11 @@ class ResponseContext {
   final Map<String, String> headers;
   final Uint8List? body;
 
-  /// A [JsonWriter] whose native buffer IS the response body (win ③): the
-  /// answerer sends it straight from native memory, and the runner disposes it
-  /// after the (synchronous) respond — no `toBytes()` copy. Mutually exclusive
-  /// with [body]/[bodyStream]/[filePath]. Falls back to [toBytes] on the slow
-  /// (generated) answer path via [bodyBytes].
-  ///
-  /// Typed `Object?`, not `JsonWriter?`: a `Finalizable`-typed field in this
-  /// const-constructor class trips a CFE incremental-compile bug (a spurious
-  /// "const constructor can't have a body" surfaces across test files). Read it
-  /// back with [bodyWriterOrNull].
-  final Object? bodyWriter;
-
-  /// The [bodyWriter] as a [JsonWriter] (see that field for why it is `Object?`).
-  JsonWriter? get bodyWriterOrNull => bodyWriter as JsonWriter?;
+  /// A [JsonWriter] whose buffer IS the response body: the answerer sends its
+  /// bytes in place and the runner returns it to the pool after the
+  /// (synchronous) respond — no `toBytes()` copy. Mutually exclusive with
+  /// [body]/[bodyStream]/[filePath].
+  final JsonWriter? bodyWriter;
 
   /// Cookies to set, each sent as its own `set-cookie` header (a header
   /// map cannot hold several).
@@ -1038,10 +1029,10 @@ class ResponseContext {
     return ResponseContext.jsonBody(data, status: status, headers: headers);
   }
 
-  /// Serializes a JSON response with a native [JsonWriter], driven by [build].
-  /// On large payloads this is ~2.5x faster than [jsonBody] (which goes through
-  /// dart:convert): the bytes are built in a C++ buffer and cross into Dart
-  /// once. Prefer it for hot JSON handlers; [jsonBody] is simpler for one-offs.
+  /// Serializes a JSON response with a [JsonWriter], driven by [build]: the
+  /// bytes are written straight into a reused buffer, with no intermediate
+  /// `Map` or `String`. Prefer it for hot JSON handlers; [jsonBody] is simpler
+  /// for one-offs.
   ///
   /// ```dart
   /// ResponseContext.jsonWriter((w) {
@@ -1060,9 +1051,8 @@ class ResponseContext {
       w.release();
       rethrow;
     }
-    // Hand the live writer to the runner (win ③): the answerer sends its native
-    // buffer straight to the engine and disposes it after respond — no toBytes()
-    // copy. The NativeFinalizer frees it if the response is never answered.
+    // Hand the live writer to the runner: the answerer sends its bytes in
+    // place and releases it after respond — no toBytes() copy.
     return ResponseContext(
       status: status,
       headers: {'content-type': 'application/json; charset=utf-8', ...headers},
@@ -1245,9 +1235,8 @@ class ResponseContext {
 
   /// The bytes placed on the wire (empty for a null body). The empty body is
   /// one shared instance — treat it as immutable. A [bodyWriter] is copied out
-  /// here only for the slow (generated) answer path; the fast answerer reads
-  /// the writer's native buffer directly (win ③).
-  Uint8List get bodyBytes => body ?? bodyWriterOrNull?.toBytes() ?? _emptyBody;
+  /// here; the fast answerer reads the writer's buffer in place.
+  Uint8List get bodyBytes => body ?? bodyWriter?.toBytes() ?? _emptyBody;
 
   static final Uint8List _emptyBody = Uint8List(0);
 }

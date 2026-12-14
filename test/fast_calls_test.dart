@@ -37,6 +37,23 @@ void main() {
     return view.sublist(0, n);
   }
 
+  test('the timing value written digit by digit is the formatted one', () {
+    for (final us in [
+      0, 1, 9, 10, 99, 100, 101, 999, 1000, 1001, 1999, 12345, 999999, //
+      1000000, 1000999, 123456789, 86400000000, 999999999999,
+    ]) {
+      final view = Uint8List(64);
+      final end = FastCalls.putServerTiming(us, view, 3);
+      expect(
+        utf8.decode(view.sublist(3, end)),
+        FastCalls.serverTiming(us),
+        reason: '$us',
+      );
+      expect(view.sublist(0, 3), [0, 0, 0], reason: 'nothing before [at]');
+      expect(view[end], 0, reason: 'nothing after the value');
+    }
+  });
+
   test('header list encoding matches the generated encoder', () {
     for (final headers in <Map<String, String>>[
       const {},

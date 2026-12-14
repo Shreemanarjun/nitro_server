@@ -39,7 +39,7 @@ declare -A LAUNCH=(
   [nitro-threads]="build/native_cli/bundle/bin/compare --keep-alive --isolates $SRV_N --workers $SRV_N --io threads --serve nitro"
   [nitro-isolates]="build/native_cli/bundle/bin/compare --keep-alive --isolates $SRV_N --io isolates --serve nitro"
   [nitro-dylib]="env NITRO_SERVER_DYLIB=/app/build/lib/libnitro_server.so ./compare_dylib --keep-alive --isolates $SRV_N --workers $SRV_N --serve nitro"
-  [nitro-base]="env NITRO_SERVER_DYLIB=/app/libnitro_server_base.so ./compare_dylib_base --keep-alive --isolates $SRV_N --workers $SRV_N --serve nitro"
+  [nitro-base]="/app/base_cli/bundle/bin/compare --keep-alive --isolates $SRV_N --workers $SRV_N --serve nitro"
   [dartio]="./compare_dylib --keep-alive --isolates $SRV_N --serve dartio"
   [shelf]="./compare_dylib --keep-alive --isolates $SRV_N --serve shelf"
   [go]="env GOMAXPROCS=$SRV_N ./compare_go_server"
@@ -53,7 +53,7 @@ declare -A CONFIG=(
   [nitro-threads]="nitro-native with ServerConfig(io: ServerIo.engineThreads): $SRV_N engine loop threads hand requests to the $SRV_N isolates (the model before isolate-driven I/O); same binary and parity config as nitro-native"
   [nitro-isolates]="nitro-native with ServerConfig(io: ServerIo.isolates): every isolate runs its own socket loop even when there is only one (the default picks engine threads for a single isolate)"
   [nitro-dylib]="DynamicLibrary; isolates=$SRV_N (engine fans CPU work across them)"
-  [nitro-base]="A/B baseline — the tree at ${BASE_REF:-?}, same build as nitro-dylib; isolates=$SRV_N"
+  [nitro-base]="A/B baseline — the tree at ${BASE_REF:-?}, same build as nitro-native; isolates=$SRV_N"
   [dartio]="dart:io HttpServer; shared isolates=$SRV_N (SO_REUSEPORT)"
   [shelf]="shelf_io.serve; shared isolates=$SRV_N (SO_REUSEPORT, dart:io underneath)"
   [go]="net/http; GOMAXPROCS=$SRV_N"
@@ -302,16 +302,16 @@ else:
 # delta. Positive = the working tree is faster.
 _ab=[]
 for rt in routes:
-    a,b=med("nitro-base",rt,"rps"),med("nitro-dylib",rt,"rps")
+    a,b=med("nitro-base",rt,"rps"),med("nitro-native",rt,"rps")
     if a and b: _ab.append((rt,a,b,(b-a)/a))
 if _ab:
     _wab=max(_ab,key=lambda g: abs(g[3]))
-    base_vs_tree=["## nitro-base vs nitro-dylib (A/B of two builds, interleaved in this run)", "",
-                  f"Baseline = `{__import__('os').environ.get('BASE_REF','?')}`; working tree = nitro-dylib. "
+    base_vs_tree=["## nitro-base vs nitro-native (A/B of two builds, interleaved in this run)", "",
+                  f"Baseline = `{__import__('os').environ.get('BASE_REF','?')}`; working tree = nitro-native. "
                   "Medians over the same interleaved reps; delta = (tree − base) / base.", "",
-                  "| route | nitro-base req/s | nitro-dylib req/s | delta | base p99 | tree p99 |", "|---|--:|--:|--:|--:|--:|"]
+                  "| route | nitro-base req/s | nitro-native req/s | delta | base p99 | tree p99 |", "|---|--:|--:|--:|--:|--:|"]
     for rt,a,b,d in _ab:
-        base_vs_tree.append(f"| {rt} | {a:.0f} | {b:.0f} | {d*100:+.1f}% | {med('nitro-base',rt,'p99_ms'):.2f} | {med('nitro-dylib',rt,'p99_ms'):.2f} |")
+        base_vs_tree.append(f"| {rt} | {a:.0f} | {b:.0f} | {d*100:+.1f}% | {med('nitro-base',rt,'p99_ms'):.2f} | {med('nitro-native',rt,'p99_ms'):.2f} |")
     base_vs_tree += ["", (f"**Every route within ±5%** (widest {_wab[3]*100:+.1f}% on `{_wab[0]}`): no measurable difference between the two builds at this rep count."
                           if abs(_wab[3])<=0.05 else
                           f"**Widest delta {_wab[3]*100:+.1f}% on `{_wab[0]}`** ({_wab[1]:.0f} → {_wab[2]:.0f} req/s) — beyond the ±5% noise band; rerun with more reps before believing it.")]

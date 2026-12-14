@@ -2,45 +2,35 @@
 
 Throughput + full latency distribution + peak memory, one run, medians over reps.
 
-**Headline:** the cleanest win is `/echo` — **99k vs Go's 80k** on real request-body parsing, with no fairness asterisk (`/static` is engine-served, `/work` carries the route note below). nitro is also ~2.7× Go on `/work` and trails Node on `/echo`. Second on trivial routes: Go leads light I/O (`/json`) by ~32%.
+**Headline (2026-12-09, nitro_server 1.1.0, 2 server cores):** nitro's default (two isolates, each running the socket loop of its own connections) and dox_core lead the light handler routes at about 300k req/s, which is the load generator's ceiling on its two cores, so those two are a tie here; nitro on its engine threads does 183k, Go 151k, Node 80k, ion_web 76–101k, dart:io 63k, shelf 46k. On `/work` (encode 200 JSON records per request) Node and nitro lead at 30k, with dox and Go at 19–20k. On a 4 KiB `POST /echo` nitro does 221k against dox's 113k and Go's 80k. Per-core ranking of nitro and dox without the generator's ceiling: [ANALYSIS-dox.md](ANALYSIS-dox.md).
 
-`p50:p99` is the tail-flatness ratio: **lower = flatter distribution, NOT faster.** dartio's 1.6× on `/work` is flatter than nitro's 3.4× but at 9k vs 46k req/s — i.e. 1.6× of a slow number. **bold** req/s = fastest for that route.
+`p50:p99` is the tail-flatness ratio: **lower = flatter distribution, NOT faster.** dartio's 1.3× on `/work` is flatter than nitro's 2.1× but at 5k vs 30k req/s — i.e. 1.3× of a slow number. **bold** req/s = fastest for that route.
 
-**nitro-native ≈ nitro-dylib on every route** (170k/172k on `/hello`, 45k/46k on `/work`; widest gap 4% on `/echo|POST|4096`) — within run-to-run noise. The `@Native` code-asset vs `DynamicLibrary` FFI boundary costs nothing measurable.
 
-## nitro-base vs nitro-dylib (A/B of two builds, interleaved in this run)
 
-Baseline = `HEAD (eccef3f)`; working tree = nitro-dylib. Medians over the same interleaved reps; delta = (tree − base) / base.
-
-| route | nitro-base req/s | nitro-dylib req/s | delta | base p99 | tree p99 |
-|---|--:|--:|--:|--:|--:|
-| /hello | 177001 | 171525 | -3.1% | 1.04 | 1.06 |
-| /json | 171978 | 166466 | -3.2% | 1.11 | 1.10 |
-| /static | 459818 | 455396 | -1.0% | 0.47 | 0.56 |
-| /q?a=1&b=two | 167739 | 158205 | -5.7% | 1.21 | 1.22 |
-| /users/42 | 166550 | 164492 | -1.2% | 1.12 | 1.14 |
-| /files/x | 171092 | 168080 | -1.8% | 1.17 | 1.12 |
-| /mw | 175676 | 169213 | -3.7% | 1.06 | 1.04 |
-| /work | 44887 | 45541 | +1.5% | 4.10 | 4.11 |
-| /echo|POST|4096 | 101805 | 99165 | -2.6% | 1.55 | 1.53 |
-
-**Widest delta -5.7% on `/q?a=1&b=two`** (167739 → 158205 req/s) — beyond the ±5% noise band; rerun with more reps before believing it.
 
 ## Machine
-- generator: oha 1.16.0 — run IN-container, pinned to cores 3-5 (disjoint from the server's 0-2)
-- container: Debian GNU/Linux 13 (trixie) on aarch64; VM cores visible=6
-- server cores=0-2 (3), client cores=3-5; memory cap=7.7 GiB
-- load: 64 connections, 8s/route, 5 reps interleaved, keep-alive; median reported
+- generator: oha 1.16.0 — run IN-container, pinned to cores 2-3 (disjoint from the server's 0-1)
+- container: Debian GNU/Linux 13 (trixie) on aarch64; VM cores visible=4
+- server cores=0-1 (2), client cores=2-3; memory cap=5.8 GiB
+- load: 64 connections, 10s/route, 5 reps interleaved (order reversed on even reps), keep-alive; median reported
 - host: docker --cpuset-cpus pin inside colima VM (Apple Silicon). For a cross-machine matrix, rerun run.sh on each host.
+- image: nitro-blackbox 1ec89b999e27, tree 4b87f96
+- rerun (from the repo root; builds the same image, then runs this exact configuration):
 
-## Per-framework configuration (equal CPU budget = 3 cores)
-- **nitro-base**: A/B baseline — the tree at HEAD (eccef3f), same build as nitro-dylib; isolates=3
-- **nitro-native**: @Native code asset; isolates=3 (engine fans CPU work across them)
-- **nitro-dylib**: DynamicLibrary; isolates=3 (engine fans CPU work across them)
-- **go**: net/http; GOMAXPROCS=3
-- **node**: http + cluster; NODE_PROCS=3 workers
-- **dartio**: dart:io HttpServer; shared isolates=3 (SO_REUSEPORT)
-- **shelf**: shelf_io.serve; shared isolates=3 (SO_REUSEPORT, dart:io underneath)
+  ```sh
+  benchmark/blackbox/run.sh --cpus 0-3 --mem 4g --reps 5 --duration 10s --connections 64 --frameworks "nitro-native nitro-threads go node dartio shelf ion dox"
+  ```
+
+## Per-framework configuration (equal CPU budget = 2 cores)
+- **nitro-native**: @Native code asset; isolates=2, each running its own socket loop (ServerConfig.io default: auto); parity config: no Server-Timing/x-server/Keep-Alive line, no per-request timeout, HTTP/1.1 only, no metrics recording
+- **nitro-threads**: nitro-native with ServerConfig(io: ServerIo.engineThreads): 2 engine loop threads hand requests to the 2 isolates (the model before isolate-driven I/O); same binary and parity config as nitro-native
+- **go**: net/http; GOMAXPROCS=2
+- **node**: http + cluster; NODE_PROCS=2 workers
+- **dartio**: dart:io HttpServer; shared isolates=2 (SO_REUSEPORT)
+- **shelf**: shelf_io.serve; shared isolates=2 (SO_REUSEPORT, dart:io underneath)
+- **ion**: ion_web 0.1.2 + ion_router 0.1.1; shared isolates=2 (SO_REUSEPORT, pure-Dart HTTP/1.1 over dart:io sockets)
+- **dox**: dox_core on its default server dox_http_native (Rust HTTP parsing, handlers in Dart); totalIsolate=2 (SO_REUSEPORT); parity config: default response headers cleared like dartio/shelf, CORS off, HTTP/1.1 only
 
 
 ## Equal-work routes (same handler work, equal CPU budget)
@@ -49,69 +39,77 @@ Baseline = `HEAD (eccef3f)`; working tree = nitro-dylib. Medians over the same i
 
 | route | framework | req/s | p50 | p90 | p95 | p99 | p50:p99 |
 |---|---|--:|--:|--:|--:|--:|--:|
-| /hello | nitro-base | 177001 | 0.33 | 0.52 | 0.61 | 1.04 | 3.2× |
-| /hello | nitro-native | 170143 | 0.34 | 0.53 | 0.64 | 1.06 | 3.1× |
-| /hello | nitro-dylib | 171525 | 0.34 | 0.54 | 0.65 | 1.06 | 3.1× |
-| /hello | go | **225250** | 0.22 | 0.53 | 0.74 | 1.40 | 6.2× |
-| /hello | node | 149052 | 0.39 | 0.61 | 0.74 | 0.98 | 2.5× |
-| /hello | dartio | 78572 | 0.57 | 1.04 | 2.14 | 9.15 | 16.0× |
-| /hello | shelf | 51101 | 0.88 | 1.36 | 2.89 | 10.17 | 11.5× |
+| /hello | nitro-native | **302002** | 0.20 | 0.25 | 0.27 | 0.50 | 2.5× |
+| /hello | nitro-threads | 183168 | 0.32 | 0.47 | 0.55 | 0.76 | 2.4× |
+| /hello | go | 151075 | 0.36 | 0.82 | 0.97 | 1.38 | 3.9× |
+| /hello | node | 79886 | 0.81 | 0.98 | 1.10 | 1.76 | 2.2× |
+| /hello | dartio | 63006 | 1.04 | 1.33 | 1.40 | 1.65 | 1.6× |
+| /hello | shelf | 46027 | 1.42 | 1.79 | 1.88 | 3.53 | 2.5× |
+| /hello | ion | 76156 | 0.56 | 1.44 | 2.98 | 3.57 | 6.4× |
+| /hello | dox | 297657 | 0.20 | 0.28 | 0.34 | 0.46 | 2.3× |
 | | | | | | | | |
-| /json | nitro-base | 171978 | 0.33 | 0.55 | 0.67 | 1.11 | 3.4× |
-| /json | nitro-native | 169738 | 0.34 | 0.54 | 0.64 | 1.11 | 3.2× |
-| /json | nitro-dylib | 166466 | 0.34 | 0.56 | 0.69 | 1.10 | 3.2× |
-| /json | go | **219689** | 0.23 | 0.53 | 0.77 | 1.42 | 6.3× |
-| /json | node | 149517 | 0.39 | 0.62 | 0.75 | 0.98 | 2.5× |
-| /json | dartio | 70805 | 0.60 | 1.09 | 2.23 | 9.44 | 15.7× |
-| /json | shelf | 61272 | 0.87 | 1.42 | 2.47 | 7.73 | 8.9× |
+| /json | nitro-native | **299482** | 0.21 | 0.26 | 0.27 | 0.51 | 2.5× |
+| /json | nitro-threads | 185210 | 0.32 | 0.48 | 0.55 | 0.90 | 2.9× |
+| /json | go | 150546 | 0.36 | 0.83 | 0.97 | 1.40 | 3.9× |
+| /json | node | 80684 | 0.77 | 0.92 | 1.03 | 1.64 | 2.1× |
+| /json | dartio | 61456 | 0.95 | 1.41 | 1.54 | 1.88 | 2.0× |
+| /json | shelf | 45712 | 1.34 | 1.75 | 1.88 | 3.43 | 2.6× |
+| /json | ion | 88032 | 0.57 | 0.92 | 1.37 | 3.56 | 6.2× |
+| /json | dox | 296603 | 0.20 | 0.29 | 0.34 | 0.47 | 2.3× |
 | | | | | | | | |
-| /q?a=1&b=two | nitro-base | 167739 | 0.35 | 0.53 | 0.65 | 1.21 | 3.5× |
-| /q?a=1&b=two | nitro-native | 156276 | 0.37 | 0.56 | 0.68 | 1.31 | 3.6× |
-| /q?a=1&b=two | nitro-dylib | 158205 | 0.36 | 0.56 | 0.68 | 1.22 | 3.3× |
-| /q?a=1&b=two | go | **217662** | 0.23 | 0.54 | 0.78 | 1.41 | 6.2× |
-| /q?a=1&b=two | node | 131144 | 0.44 | 0.68 | 0.85 | 1.08 | 2.5× |
-| /q?a=1&b=two | dartio | 68749 | 0.64 | 1.20 | 2.68 | 9.67 | 15.1× |
-| /q?a=1&b=two | shelf | 58149 | 0.90 | 1.44 | 2.74 | 3.79 | 4.2× |
+| /q?a=1&b=two | nitro-native | **284212** | 0.21 | 0.28 | 0.31 | 0.60 | 2.8× |
+| /q?a=1&b=two | nitro-threads | 172714 | 0.33 | 0.53 | 0.61 | 1.45 | 4.4× |
+| /q?a=1&b=two | go | 145547 | 0.37 | 0.85 | 1.00 | 1.42 | 3.8× |
+| /q?a=1&b=two | node | 71940 | 0.86 | 1.01 | 1.18 | 1.83 | 2.1× |
+| /q?a=1&b=two | dartio | 57785 | 1.04 | 1.45 | 1.59 | 2.32 | 2.2× |
+| /q?a=1&b=two | shelf | 42725 | 1.42 | 1.85 | 1.97 | 3.64 | 2.6× |
+| /q?a=1&b=two | ion | 90267 | 0.69 | 0.98 | 1.04 | 1.72 | 2.5× |
+| /q?a=1&b=two | dox | 262211 | 0.22 | 0.36 | 0.42 | 0.50 | 2.2× |
 | | | | | | | | |
-| /users/42 | nitro-base | 166550 | 0.35 | 0.55 | 0.67 | 1.12 | 3.2× |
-| /users/42 | nitro-native | 163389 | 0.36 | 0.55 | 0.65 | 1.13 | 3.2× |
-| /users/42 | nitro-dylib | 164492 | 0.35 | 0.55 | 0.66 | 1.14 | 3.2× |
-| /users/42 | go | **222731** | 0.23 | 0.52 | 0.75 | 1.33 | 5.8× |
-| /users/42 | node | 143595 | 0.40 | 0.64 | 0.77 | 1.06 | 2.7× |
-| /users/42 | dartio | 72419 | 0.57 | 1.05 | 2.28 | 8.72 | 15.4× |
-| /users/42 | shelf | 60880 | 0.85 | 1.46 | 2.46 | 4.88 | 5.8× |
+| /users/42 | nitro-native | **293230** | 0.21 | 0.26 | 0.28 | 0.55 | 2.6× |
+| /users/42 | nitro-threads | 185374 | 0.32 | 0.49 | 0.56 | 0.78 | 2.4× |
+| /users/42 | go | 149190 | 0.36 | 0.83 | 0.98 | 1.40 | 3.9× |
+| /users/42 | node | 79390 | 0.80 | 0.92 | 1.08 | 1.66 | 2.1× |
+| /users/42 | dartio | 62106 | 1.00 | 1.26 | 1.35 | 1.67 | 1.7× |
+| /users/42 | shelf | 44903 | 1.37 | 1.66 | 1.77 | 3.42 | 2.5× |
+| /users/42 | ion | 89679 | 0.60 | 1.06 | 1.19 | 1.80 | 3.0× |
+| /users/42 | dox | 287716 | 0.21 | 0.30 | 0.36 | 0.48 | 2.3× |
 | | | | | | | | |
-| /files/x | nitro-base | 171092 | 0.33 | 0.52 | 0.64 | 1.17 | 3.5× |
-| /files/x | nitro-native | 164254 | 0.35 | 0.55 | 0.68 | 1.15 | 3.2× |
-| /files/x | nitro-dylib | 168080 | 0.35 | 0.54 | 0.65 | 1.12 | 3.2× |
-| /files/x | go | **221278** | 0.23 | 0.53 | 0.76 | 1.37 | 6.0× |
-| /files/x | node | 144436 | 0.41 | 0.66 | 0.79 | 1.04 | 2.5× |
-| /files/x | dartio | 80262 | 0.61 | 1.02 | 1.74 | 5.16 | 8.4× |
-| /files/x | shelf | 60408 | 0.86 | 1.40 | 2.28 | 9.17 | 10.6× |
+| /files/x | nitro-native | **303039** | 0.20 | 0.25 | 0.27 | 0.52 | 2.5× |
+| /files/x | nitro-threads | 184825 | 0.32 | 0.49 | 0.55 | 0.74 | 2.3× |
+| /files/x | go | 148999 | 0.36 | 0.83 | 0.98 | 1.40 | 3.9× |
+| /files/x | node | 79131 | 0.78 | 0.92 | 1.08 | 1.65 | 2.1× |
+| /files/x | dartio | 60965 | 1.05 | 1.47 | 1.60 | 2.02 | 1.9× |
+| /files/x | shelf | 45255 | 1.41 | 1.81 | 1.90 | 2.50 | 1.8× |
+| /files/x | ion | 97398 | 0.61 | 0.82 | 0.90 | 1.52 | 2.5× |
+| /files/x | dox | 275773 | 0.21 | 0.34 | 0.40 | 0.49 | 2.3× |
 | | | | | | | | |
-| /mw | nitro-base | 175676 | 0.33 | 0.52 | 0.62 | 1.06 | 3.2× |
-| /mw | nitro-native | 167033 | 0.35 | 0.55 | 0.66 | 1.10 | 3.1× |
-| /mw | nitro-dylib | 169213 | 0.34 | 0.53 | 0.62 | 1.04 | 3.0× |
-| /mw | go | **222527** | 0.20 | 0.53 | 0.77 | 1.43 | 7.2× |
-| /mw | node | 149982 | 0.40 | 0.60 | 0.77 | 0.99 | 2.5× |
-| /mw | dartio | 82902 | 0.56 | 1.03 | 2.09 | 6.83 | 12.1× |
-| /mw | shelf | 60997 | 0.86 | 1.42 | 2.20 | 4.26 | 5.0× |
+| /mw | nitro-native | **298406** | 0.21 | 0.25 | 0.27 | 0.51 | 2.5× |
+| /mw | nitro-threads | 190742 | 0.31 | 0.48 | 0.54 | 0.76 | 2.4× |
+| /mw | go | 150013 | 0.36 | 0.83 | 0.98 | 1.39 | 3.9× |
+| /mw | node | 81424 | 0.76 | 0.89 | 1.06 | 1.59 | 2.1× |
+| /mw | dartio | 62161 | 0.98 | 1.26 | 1.38 | 1.94 | 2.0× |
+| /mw | shelf | 46455 | 1.30 | 1.72 | 1.86 | 2.49 | 1.9× |
+| /mw | ion | 100366 | 0.60 | 0.82 | 0.88 | 1.62 | 2.7× |
+| /mw | dox | 297132 | 0.20 | 0.28 | 0.34 | 0.46 | 2.3× |
 | | | | | | | | |
-| /work | nitro-base | 44887 | 1.18 | 2.63 | 3.04 | 4.10 | 3.5× |
-| /work | nitro-native | 45047 | 1.20 | 2.59 | 3.07 | 4.29 | 3.6× |
-| /work | nitro-dylib | 45541 | 1.21 | 2.56 | 2.99 | 4.11 | 3.4× |
-| /work | go | 16641 | 0.93 | 10.89 | 14.00 | 21.18 | 22.7× |
-| /work | node | **54161** | 1.05 | 1.52 | 2.03 | 3.59 | 3.4× |
-| /work | dartio | 8598 | 7.27 | 9.18 | 9.77 | 11.36 | 1.6× |
-| /work | shelf | 8414 | 7.39 | 10.33 | 12.16 | 13.54 | 1.8× |
+| /work | nitro-native | 29635 | 2.08 | 2.31 | 3.70 | 4.39 | 2.1× |
+| /work | nitro-threads | 23745 | 2.67 | 4.02 | 4.43 | 5.26 | 2.0× |
+| /work | go | 19592 | 2.74 | 6.48 | 8.71 | 13.99 | 5.1× |
+| /work | node | **30177** | 2.09 | 2.51 | 2.82 | 5.14 | 2.5× |
+| /work | dartio | 5332 | 11.92 | 13.10 | 13.87 | 15.14 | 1.3× |
+| /work | shelf | 5023 | 12.58 | 13.75 | 14.25 | 15.37 | 1.2× |
+| /work | ion | 15566 | 5.42 | 6.21 | 6.39 | 6.69 | 1.2× |
+| /work | dox | 19219 | 3.33 | 3.88 | 4.08 | 4.48 | 1.3× |
 | | | | | | | | |
-| /echo|POST|4096 | nitro-base | 101805 | 0.57 | 0.96 | 1.13 | 1.55 | 2.7× |
-| /echo|POST|4096 | nitro-native | 102870 | 0.56 | 0.99 | 1.16 | 1.56 | 2.8× |
-| /echo|POST|4096 | nitro-dylib | 99165 | 0.58 | 0.94 | 1.11 | 1.53 | 2.7× |
-| /echo|POST|4096 | go | 80451 | 0.39 | 1.85 | 2.51 | 4.82 | 12.3× |
-| /echo|POST|4096 | node | **109984** | 0.51 | 0.85 | 1.05 | 1.51 | 3.0× |
-| /echo|POST|4096 | dartio | 64150 | 0.75 | 1.55 | 2.36 | 7.25 | 9.6× |
-| /echo|POST|4096 | shelf | 45678 | 1.01 | 2.00 | 3.31 | 9.21 | 9.1× |
+| /echo|POST|4096 | nitro-native | **220653** | 0.27 | 0.40 | 0.51 | 0.66 | 2.5× |
+| /echo|POST|4096 | nitro-threads | 101701 | 0.50 | 1.18 | 1.53 | 2.47 | 4.9× |
+| /echo|POST|4096 | go | 80459 | 0.67 | 1.61 | 1.89 | 2.56 | 3.8× |
+| /echo|POST|4096 | node | 61926 | 0.97 | 1.12 | 1.77 | 2.08 | 2.2× |
+| /echo|POST|4096 | dartio | 50844 | 1.18 | 1.61 | 1.84 | 3.60 | 3.0× |
+| /echo|POST|4096 | shelf | 38305 | 1.69 | 2.23 | 2.43 | 2.93 | 1.7× |
+| /echo|POST|4096 | ion | 58881 | 1.21 | 1.54 | 1.66 | 4.02 | 3.3× |
+| /echo|POST|4096 | dox | 112663 | 0.54 | 0.75 | 0.83 | 0.97 | 1.8× |
 | | | | | | | | |
 
 ## Engine fast-path (NOT equal work — shown separately)
@@ -120,13 +118,14 @@ nitro answers `/static` from the engine (`getStatic`, no handler/FFI); the other
 
 | route | framework | req/s | p50 | p90 | p95 | p99 | p50:p99 |
 |---|---|--:|--:|--:|--:|--:|--:|
-| /static | nitro-base | **459818** | 0.13 | 0.18 | 0.21 | 0.47 | 3.7× |
-| /static | nitro-native | 450272 | 0.13 | 0.18 | 0.23 | 0.70 | 5.6× |
-| /static | nitro-dylib | 455396 | 0.12 | 0.18 | 0.23 | 0.56 | 4.6× |
-| /static | go | 222963 | 0.22 | 0.52 | 0.76 | 1.36 | 6.3× |
-| /static | node | 148402 | 0.41 | 0.60 | 0.78 | 1.01 | 2.4× |
-| /static | dartio | 74805 | 0.56 | 1.07 | 1.95 | 6.97 | 12.4× |
-| /static | shelf | 61243 | 0.82 | 1.44 | 2.42 | 4.37 | 5.3× |
+| /static | nitro-native | **301577** | 0.21 | 0.25 | 0.27 | 0.33 | 1.6× |
+| /static | nitro-threads | 301228 | 0.20 | 0.27 | 0.28 | 0.33 | 1.6× |
+| /static | go | 149122 | 0.36 | 0.83 | 0.98 | 1.39 | 3.9× |
+| /static | node | 80804 | 0.78 | 0.92 | 1.03 | 1.64 | 2.1× |
+| /static | dartio | 62886 | 0.96 | 1.26 | 1.34 | 1.61 | 1.7× |
+| /static | shelf | 45568 | 1.32 | 1.75 | 1.95 | 3.47 | 2.6× |
+| /static | ion | 100936 | 0.60 | 0.83 | 0.92 | 1.70 | 2.8× |
+| /static | dox | 294364 | 0.20 | 0.28 | 0.33 | 0.46 | 2.3× |
 | | | | | | | | |
 
 ## Peak memory (RSS MB — whole-workload high-water per framework)
@@ -139,28 +138,30 @@ nitro's number = **3 isolate Dart heaps + the native libuv engine + per-isolate 
 
 | framework | peak RSS MB |
 |---|--:|
-| nitro-base | 153 |
-| nitro-native | 154 |
-| nitro-dylib | 151 |
+| nitro-native | 49 |
+| nitro-threads | 50 |
 | go | 12 |
-| node | 391 |
-| dartio | 53 |
-| shelf | 51 |
+| node | 280 |
+| dartio | 56 |
+| shelf | 52 |
+| ion | 76 |
+| dox | 48 |
 
 ## Response validation (rep 1)
 
 Body-byte length per route must agree across frameworks (equal bytes = fair). Mismatches flagged.
+Header bytes include the Date line (fixed length), so equal header bytes = equal wire overhead.
 
-| route | agree? | bytes (by framework) |
-|---|---|---|
-| /hello | ✅ | nitro-base=12, nitro-native=12, nitro-dylib=12, go=12, node=12, dartio=12, shelf=12 |
-| /json | ✅ | nitro-base=45, nitro-native=45, nitro-dylib=45, go=45, node=45, dartio=45, shelf=45 |
-| /static | ✅ | nitro-base=12, nitro-native=12, nitro-dylib=12, go=12, node=12, dartio=12, shelf=12 |
-| /q?a=1&b=two | ✅ | nitro-base=19, nitro-native=19, nitro-dylib=19, go=19, node=19, dartio=19, shelf=19 |
-| /users/42 | ✅ | nitro-base=7, nitro-native=7, nitro-dylib=7, go=7, node=7, dartio=7, shelf=7 |
-| /files/x | ✅ | nitro-base=13, nitro-native=13, nitro-dylib=13, go=13, node=13, dartio=13, shelf=13 |
-| /mw | ✅ | nitro-base=12, nitro-native=12, nitro-dylib=12, go=12, node=12, dartio=12, shelf=12 |
-| /work | ✅ | nitro-base=11617, nitro-native=11617, nitro-dylib=11617, go=11617, node=11617, dartio=11617, shelf=11617 |
-| /echo|POST|4096 | ✅ | nitro-base=4096, nitro-native=4096, nitro-dylib=4096, go=4096, node=4096, dartio=4096, shelf=4096 |
+| route | bodies agree? | body bytes | headers agree? | header bytes |
+|---|---|---|---|---|
+| /hello | ✅ | nitro-native=12, nitro-threads=12, go=12, node=12, dartio=12, shelf=12, ion=12, dox=12 | ⚠️ differ | nitro-native=140, nitro-threads=140, go=102, node=149, dartio=63, shelf=165, ion=140, dox=116 |
+| /json | ✅ | nitro-native=45, nitro-threads=45, go=45, node=45, dartio=45, shelf=45, ion=45, dox=45 | ⚠️ differ | nitro-native=140, nitro-threads=140, go=108, node=155, dartio=63, shelf=165, ion=140, dox=116 |
+| /static | ✅ | nitro-native=12, nitro-threads=12, go=12, node=12, dartio=12, shelf=12, ion=12, dox=12 | ⚠️ differ | nitro-native=126, nitro-threads=126, go=102, node=149, dartio=63, shelf=165, ion=126, dox=102 |
+| /q?a=1&b=two | ✅ | nitro-native=19, nitro-threads=19, go=19, node=19, dartio=19, shelf=19, ion=19, dox=19 | ⚠️ differ | nitro-native=147, nitro-threads=147, go=108, node=155, dartio=63, shelf=165, ion=147, dox=123 |
+| /users/42 | ✅ | nitro-native=7, nitro-threads=7, go=7, node=7, dartio=7, shelf=7, ion=7, dox=7 | ⚠️ differ | nitro-native=140, nitro-threads=140, go=101, node=148, dartio=62, shelf=164, ion=140, dox=116 |
+| /files/x | ✅ | nitro-native=13, nitro-threads=13, go=13, node=13, dartio=13, shelf=13, ion=13, dox=13 | ⚠️ differ | nitro-native=141, nitro-threads=141, go=102, node=149, dartio=63, shelf=165, ion=141, dox=117 |
+| /mw | ✅ | nitro-native=12, nitro-threads=12, go=12, node=12, dartio=12, shelf=12, ion=12, dox=12 | ⚠️ differ | nitro-native=140, nitro-threads=140, go=102, node=149, dartio=63, shelf=165, ion=140, dox=116 |
+| /work | ✅ | nitro-native=11617, nitro-threads=11617, go=11617, node=11617, dartio=11617, shelf=11617, ion=11617, dox=11617 | ⚠️ differ | nitro-native=150, nitro-threads=150, go=111, node=158, dartio=113, shelf=168, ion=150, dox=126 |
+| /echo|POST|4096 | ✅ | nitro-native=4096, nitro-threads=4096, go=4096, node=4096, dartio=4096, shelf=4096, ion=4096, dox=4096 | ⚠️ differ | nitro-native=142, nitro-threads=142, go=118, node=165, dartio=105, shelf=181, ion=142, dox=118 |
 
 All sampled responses returned HTTP 200.

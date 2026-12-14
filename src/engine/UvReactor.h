@@ -238,8 +238,14 @@ class UvReactor {
       int fileFd = -1;
       int64_t fileOffset = 0;
       int64_t fileRemaining = 0;
+      // The HTTP/1.1 request this answers (0: none, e.g. a WebSocket frame).
+      // One dispatched behind others on its connection waits for its turn.
+      int64_t reqId = 0;
     };
     std::vector<Pending> queue;
+    // Connections whose oldest request has answers parked for it (onAsync).
+    std::vector<int64_t> replay;
+    size_t behindTotal = 0;  // requests dispatched behind another, all conns
     bool stopping = false;  // set cross-thread; acted on by onAsync (loop thread)
     UvReactor* owner = nullptr;
     // In-flight requests dispatched by this loop: where each answer goes.
@@ -280,8 +286,10 @@ class UvReactor {
       int wrote;                       // what that send returned
       size_t off, len;                 // its bytes in heldBytes
       bool keepAlive;
+      uint32_t answers = 1;            // a pipelined run: that many, one send
     };
     std::vector<Held> held;
+    std::vector<int64_t> h2Dirty;      // conns whose h2 session has answers to pump
     std::string heldBytes;
     uint32_t batchHeads = 0;           // request heads in [batch]
     uint32_t pollAnswers = 0;          // answers the engine made in this poll
@@ -296,6 +304,7 @@ class UvReactor {
     std::string* payload;
     bool keepAlive;
     bool finish;  // resume reading / close once this write lands
+    uint32_t answers = 1;  // requests this write finishes (a pipelined run)
   };
 
   // Where a request lives, for respond() to route the answer to its loop.
@@ -346,35 +355,49 @@ class UvReactor {
   // Loop thread: write bytes; when done, resume reading / close iff `finish`.
   // A small whole answer made inside a poll is held instead (see flushHeld).
   void writeAnswer(Conn* c, std::string bytes, bool keepAlive, bool finish);
-  void queueAnswer(Conn* c, std::string bytes, bool keepAlive, bool finish);
+  void queueAnswer(Conn* c, std::string bytes, bool keepAlive, bool finish,
+                   uint32_t answers = 1);
   // An isolate answering on the loop it runs: one writev, no queue, and the
   // request is finished in place (or held, while the isolate works through a
-  // batch). False when the connection has to take the queued path (TLS, or
-  // writes already waiting).
-  bool answerNow(Loop* lp, const ReqLoc& loc, int64_t status,
+  // batch). False when the connection has to take the queued path (TLS,
+  // writes already waiting, or a request ahead of [id] still unanswered).
+  bool answerNow(Loop* lp, int64_t id, const ReqLoc& loc, int64_t status,
                  const std::vector<Header>& headers, const uint8_t* body,
                  size_t bodyLen, bool sendBody,
                  const std::string* headerLines);
   // The answer is fully written: reset the connection for its next request.
   // [parseNow] false defers a pipelined request to the next pollLoop.
-  void finishRequest(Conn* c, bool keepAlive, bool parseNow);
+  // [answers]: the write carried that many answers of a pipelined run.
+  void finishRequest(Conn* c, bool keepAlive, bool parseNow,
+                     uint32_t answers = 1);
   // A whole answer, written without the queue; what the socket does not take
   // goes through writeAnswer. Finishes the request.
-  void writeNow(Conn* c, const uv_buf_t* bufs, unsigned count, bool keepAlive);
+  void writeNow(Conn* c, const uv_buf_t* bufs, unsigned count, bool keepAlive,
+                uint32_t answers = 1);
   int sendNow(Conn* c, const uv_buf_t* bufs, unsigned count);
   // What follows a send of a whole answer: finish the request, queue what
   // the socket did not take, or drop a peer that is gone.
   void settleWrite(Conn* c, const uv_buf_t* bufs, unsigned count, int wrote,
-                   bool keepAlive);
+                   bool keepAlive, uint32_t answers = 1);
   // An answer whose bytes sit at heldBytes[off..] waits for flushHeld.
   // [betweenPolls]: given by the isolate, not from inside the loop.
   void holdAnswer(Conn* c, size_t off, bool keepAlive, bool betweenPolls);
   void flushHeld(Loop* lp);
+  // HTTP/2 answers are submitted to their session and pumped once per batch.
+#ifdef NITRO_SERVER_HTTP2
+  void markH2Dirty(Conn* c);
+#endif
+  void flushH2(Loop* lp);
   // Loop thread: write bytes now without touching request state (100-continue,
   // TLS handshake flights). TLS-aware.
   void writeRaw(Conn* c, std::string bytes);
-  // Any thread: hand [bytes] to [loc]'s loop for writing (async wake).
-  void pushWrite(const ReqLoc& loc, std::string bytes, bool finish);
+  // Any thread: hand [bytes], part of the answer to request [id], to [loc]'s
+  // loop for writing (async wake).
+  void pushWrite(const ReqLoc& loc, int64_t id, std::string bytes, bool finish);
+  // Loop thread: answers in [batch] to requests that are not their
+  // connection's oldest are set aside; those of a request that became the
+  // oldest come back in front.
+  void orderAnswers(Loop* lp, std::vector<Loop::Pending>& batch);
   // Any thread: look up request [id]; erases the reqLoc when [erase].
   bool lookupReq(int64_t id, ReqLoc& out, bool erase);
   Loop* reqLoopOf(int64_t id) const;  // the loop whose table holds [id]

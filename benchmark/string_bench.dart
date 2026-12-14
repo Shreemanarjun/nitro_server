@@ -1,18 +1,16 @@
 // String-building microbenchmark for the server hot path — the JSON response
 // build cost that dominates string-heavy endpoints.
 //
-//   A. JsonWriter (native flat buffer + interned key tokens + the ASCII
-//      fast-path encode in _marshal — win ①) building a realistic payload.
+//   A. JsonWriter (one reused byte buffer, key tokens encoded once) building
+//      a realistic payload.
 //   B. jsonEncode(map) + utf8.encode — the dart:convert baseline a naive
 //      handler pays (build a Dart String, then re-encode it to UTF-8).
-//   C. toBytes() — the writer→Dart copy that win ③ (respond straight from the
-//      native writer buffer) eliminates, measured across response sizes.
+//   C. toBytes() — the copy a response skips (the runner sends the writer's
+//      bytes in place).
 //
 // Run AOT (the server ships AOT; JIT numbers mislead):
 //   dart compile exe benchmark/string_bench.dart -o /tmp/sb && /tmp/sb
-// loadNitroServerNative() dlopens the engine from build/lib (dart compile exe
-// skips build hooks, so the lib must be built: cmake --build build/lib).
-// Prints ns/op + MB/s; A beats B, and C shows the per-response copy ③ removes.
+// Prints ns/op + MB/s.
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:nitro_server/nitro_server.dart';
@@ -54,11 +52,6 @@ int _run(int iters, void Function() body, {int warm = 2000}) {
 }
 
 void main() {
-  // Load the engine lib so JsonWriter's loader takes the open-by-path branch
-  // (its native bindings otherwise need process() visibility, absent under a
-  // bare `dart run`). The loader searches build/lib + the staged code asset.
-  loadNitroServerNative();
-
   // A realistic list-of-objects payload (ASCII keys + mixed values).
   final rows = [
     for (var i = 0; i < 20; i++)
@@ -72,7 +65,7 @@ void main() {
       },
   ];
 
-  // Interned keys (built once) — the V8-internalized-string analog.
+  // Keys encoded once.
   final kId = JsonToken('id'),
       kName = JsonToken('name'),
       kEmail = JsonToken('email'),
@@ -136,11 +129,11 @@ void main() {
     '  → JsonWriter(+toBytes) is ${(b / aFull).toStringAsFixed(2)}x the dart:convert baseline',
   );
   print(
-    '  → toBytes() copy (win ③ removes it) costs ${aFull - a} ns at $size bytes',
+    '  → toBytes() copy costs ${aFull - a} ns at $size bytes',
   );
 
-  // B2. String-value-heavy payload — isolates writeString (win ②: escape+encode
-  // in one Dart pass + jw_raw memcpy, vs encode + native jw_string escape-scan).
+  // B2. String-value-heavy payload — isolates writeString (escape and encode
+  // in one pass, straight into the buffer).
   final strs = [
     for (var i = 0; i < 50; i++) 'the quick brown fox #$i jumps over',
   ];
@@ -166,7 +159,7 @@ void main() {
   });
   print('');
   print(
-    'win ② — string-heavy ($strSize B, 50 string values): writeString build+toBytes = $sNs ns  (${(strSize / (sNs / 1e9) / 1e6).toStringAsFixed(0)} MB/s)',
+    'string-heavy ($strSize B, 50 string values): writeString build+toBytes = $sNs ns  (${(strSize / (sNs / 1e9) / 1e6).toStringAsFixed(0)} MB/s)',
   );
 
   // Decode direction: utf8.decode vs the ASCII fast-path across sizes.

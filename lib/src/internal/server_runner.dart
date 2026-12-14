@@ -365,6 +365,9 @@ class ServerRunner {
   /// Test seam: ids with a live WebSocket session.
   Set<int> get wsSessionIdsForTesting => {..._wsSessions.keys};
 
+  /// Test seam: ids whose end arrived before their head.
+  Set<int> get earlyEndIdsForTesting => {..._earlyComplete};
+
   /// Test seam: every WebSocket connection id ever opened (sessions remove
   /// themselves on close, so liveness alone cannot prove an open happened).
   Set<int> get wsOpenedIdsForTesting => _wsOpened.ids;
@@ -1132,6 +1135,8 @@ class ServerRunner {
         // head instead (see _onHead).
         final pending = _pending[chunk.requestId];
         if (pending == null) {
+          // The end of a request that was answered already is not early.
+          if (_completed.contains(chunk.requestId)) return;
           _earlyComplete.add(chunk.requestId);
           _boundEarly();
         } else if (pending.stream case final stream?) {
@@ -1291,7 +1296,7 @@ class ServerRunner {
     // gone) has no connection to answer on: drop the late answer here rather
     // than hand it to the engine, which would discard it anyway.
     if (_completed.contains(requestId) && !_pending.containsKey(requestId)) {
-      response.bodyWriterOrNull?.release();
+      response.bodyWriter?.release();
       return;
     }
     // Normalize response header names to lowercase (HTTP/1.1 is case-
@@ -1357,14 +1362,20 @@ class ServerRunner {
       break;
     }
     response = response.copyWith(headers: headers);
-    if (_collectMetrics) _record(requestId, response.status);
-    // Dispatch-to-answer time, emitted as `Server-Timing`. Computed once here
-    // (the pending entry is still live) and reused by whichever answer path
-    // runs. -1 when timing is off or the request is already gone.
-    final pending = _responseTiming ? _pending[requestId] : null;
-    final timingUs = pending != null
+    // Dispatch-to-answer time: one clock reading for the route's metrics and
+    // for `Server-Timing` (the pending entry is still live), reused by
+    // whichever answer path runs. -1 when timing is off or the request is
+    // already gone.
+    final pending = _collectMetrics || _responseTiming
+        ? _pending[requestId]
+        : null;
+    final elapsedUs = pending != null
         ? _clock.elapsedMicroseconds - pending.startedUs
         : -1;
+    if (_collectMetrics && pending != null) {
+      _record(pending, elapsedUs, response.status);
+    }
+    final timingUs = _responseTiming ? elapsedUs : -1;
     if (response.bodyStream != null) {
       _answerStream(requestId, response, timingUs);
     } else if (response.filePath case final path?) {
@@ -1466,12 +1477,10 @@ class ServerRunner {
   }
 
   /// Counts one answer against its route (dispatch to answer, in µs).
-  void _record(int requestId, int status) {
-    final pending = _pending[requestId];
-    if (pending == null) return;
+  void _record(_Pending pending, int elapsedUs, int status) {
     final pattern = pending.metricsPattern ?? '*unmatched*';
     final acc = _metrics[pattern] ??= MetricsAccumulator(pattern);
-    acc.record(_clock.elapsedMicroseconds - pending.startedUs, status);
+    acc.record(elapsedUs, status);
     _answered++;
     if (status >= 500) _errors++;
     final cls = status ~/ 100;
@@ -1539,26 +1548,16 @@ class ServerRunner {
 
   void _answer(int requestId, ResponseContext response, int timingUs) {
     if (_closed) return;
-    final writer = response.bodyWriterOrNull;
+    final writer = response.bodyWriter;
     try {
       final fast = _fast;
-      if (fast != null && writer != null) {
-        // Win ③: send the writer's native buffer straight to the engine — no
-        // toBytes() copy, no stage copy.
-        fast.respondFromWriter(
-          requestId,
-          response.status,
-          response.headers,
-          writer,
-          _setCookies(response),
-          timingUs,
-        );
-      } else if (fast != null) {
+      if (fast != null) {
         fast.respond(
           requestId,
           response.status,
           response.headers,
-          response.bodyBytes,
+          // A writer's bytes are read in place: respond copies them out.
+          writer?.bytesView ?? response.bodyBytes,
           _setCookies(response),
           timingUs,
         );
@@ -1575,8 +1574,7 @@ class ServerRunner {
       // away mid-flight. Exactly-once is the engine's job; Dart never retries.
     } finally {
       // Read synchronously by respond, so return the writer to the per-isolate
-      // pool for reuse now (see JsonWriter pooling); the NativeFinalizer is only
-      // the never-answered safety net.
+      // pool for reuse now (see JsonWriter pooling).
       writer?.release();
     }
   }

@@ -321,10 +321,10 @@ await server.post('/orders', (r) {
 });
 ```
 
-Native JSON writer (encodes into the engine's buffer, no Dart string):
+JSON writer (writes UTF-8 bytes into a reused buffer, no `Map` or `String`):
 
 ```dart
-final kId = JsonToken('id'), kName = JsonToken('name'); // hoist interned keys
+final kId = JsonToken('id'), kName = JsonToken('name'); // encode the keys once
 
 await server.get('/report', (_) => ResponseContext.jsonWriter((w) {
   w..beginObject()..key('ok')..writeBool(true)..key('rows')..beginArray();
@@ -780,79 +780,63 @@ try {
 ## Performance
 
 `benchmark/blackbox/run.sh`: every framework an opaque HTTP server, `oha` at
-64 keep-alive connections, 3 server cores each, load generator on other cores,
-medians of interleaved reps, responses byte-validated. Linux container on
-Apple Silicon, nitro 0.8.0, 2026-10-22, final engine, 5 reps. `nitro` =
-`_dylib` build; `@Native` within 4% on every route. Hardening cost vs the
-pre-audit tree, same run (`--base`): 1–4% on light routes (widest
--5.7% on `/q?a=1&b=two`), none on `/work`.
+64 keep-alive connections, 2 server cores each, load generator on 2 other
+cores, medians of 5 interleaved reps, responses byte-validated. Linux
+container on Apple Silicon, nitro_server 1.1.0, 2026-12-09.
 
 | framework | configuration |
 |-----------|---------------|
-| nitro | `isolates: 3` |
-| go | `net/http`, `GOMAXPROCS=3` |
-| node | `http` + `cluster`, 3 workers |
-| dart:io | `HttpServer`, 3 isolates (`SO_REUSEPORT`) |
-| shelf | `shelf_io.serve`, 3 isolates |
+| nitro | `nitro_server` 1.1.0, `isolates: 2`: each isolate runs the socket loop of its own connections (the default for more than one isolate) |
+| nitro (engine threads) | the same binary with `io: ServerIo.engineThreads` |
+| dox | `dox_core` 3.2.13 on `dox_http_native` (Rust HTTP server, handlers in Dart), 2 isolates |
+| go | `net/http`, `GOMAXPROCS=2` |
+| node | `http` + `cluster`, 2 workers |
+| ion_web | `ion_web` 0.1.2 + `ion_router` 0.1.1, 2 isolates |
+| dart:io | `HttpServer`, 2 isolates (`SO_REUSEPORT`) |
+| shelf | `shelf_io.serve`, 2 isolates |
 
-Throughput (req/s, median; **bold** = fastest):
+Throughput (req/s; **bold** = fastest, within 2%):
 
-| route | nitro | go | node | dart:io | shelf |
-|-------|------:|---:|-----:|--------:|------:|
-| `/json` (light I/O)¹ | 166k | **220k** | 150k | 71k | 61k |
-| `/work` (encode 200 JSON records)² | 46k | 17k | **54k** | 8.6k | 8.4k |
-| `/echo` (4 KB body) | 99k | 80k | **110k** | 64k | 46k |
-| `/static` (engine fast-path)³ | **455k** | 223k | 148k | 75k | 61k |
+| route | nitro | dox | nitro (engine threads) | go | node | ion_web | dart:io | shelf |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| `/hello` | **302k** | **298k** | 183k | 151k | 79.9k | 76.2k | 63.0k | 46.0k |
+| `/json` | **299k** | **297k** | 185k | 151k | 80.7k | 88.0k | 61.5k | 45.7k |
+| `/users/42` | **293k** | **288k** | 185k | 149k | 79.4k | 89.7k | 62.1k | 44.9k |
+| `/q?a=1&b=two` | **284k** | 262k | 173k | 146k | 71.9k | 90.3k | 57.8k | 42.7k |
+| `/files/x` | **303k** | 276k | 185k | 149k | 79.1k | 97.4k | 61.0k | 45.3k |
+| `/mw` | **298k** | **297k** | 191k | 150k | 81.4k | 100k | 62.2k | 46.5k |
+| `/static`¹ | **302k** | 294k | **301k** | 149k | 80.8k | 101k | 62.9k | 45.6k |
+| `/work`² | **29.6k** | 19.2k | 23.7k | 19.6k | **30.2k** | 15.6k | 5.3k | 5.0k |
+| `POST /echo` (4 KiB) | **221k** | 113k | 102k | 80.5k | 61.9k | 58.9k | 50.8k | 38.3k |
 
-¹ `/hello`, `/q`, `/users`, `/files`, `/mw` are within ~5% of `/json`.
-² per-request encode on every framework.
-³ nitro answers from the engine (`getStatic`); the others run a handler.
+¹ nitro answers `/static` from the engine (`getStatic`); the others run a handler.
+² every framework encodes the 200 records on each request.
 
-Tail latency, `/work` (ms, median; **bold** = best p99):
+p99 latency (ms; **bold** = lowest, within 5%):
 
-| framework | p50 | p90 | p99 | p50:p99 |
-|-----------|----:|----:|----:|--------:|
-| node | 1.05 | 1.52 | **3.59** | 3.4× |
-| nitro | 1.21 | 2.56 | 4.11 | 3.4× |
-| dart:io | 7.27 | 9.18 | 11.36 | 1.6× |
-| shelf | 7.39 | 10.33 | 13.54 | 1.8× |
-| go | 0.93 | 10.89 | 21.18 | 22.7× |
+| route | nitro | dox | nitro (engine threads) | go | node | ion_web | dart:io | shelf |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| `/hello` | 0.50 | **0.46** | 0.76 | 1.38 | 1.76 | 3.57 | 1.65 | 3.53 |
+| `/users/42` | 0.55 | **0.48** | 0.78 | 1.40 | 1.66 | 1.80 | 1.67 | 3.42 |
+| `/work` | **4.39** | **4.48** | 5.26 | 13.99 | 5.14 | 6.69 | 15.14 | 15.37 |
+| `POST /echo` (4 KiB) | **0.66** | 0.97 | 2.47 | 2.56 | 2.08 | 4.02 | 3.60 | 2.93 |
 
-Peak RSS (whole workload; **bold** = lowest):
+Peak memory over the whole run:
 
-| framework | nitro | go | node | dart:io | shelf |
-|-----------|------:|---:|-----:|--------:|------:|
-| peak RSS | 151 MB | **12 MB** | 391 MB | 53 MB | 51 MB |
+| | nitro | dox | nitro (engine threads) | go | node | ion_web | dart:io | shelf |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| peak RSS | 49 MB | 48 MB | 50 MB | 12 MB | 280 MB | 76 MB | 56 MB | 52 MB |
 
-nitro = 3 isolate heaps + the engine; a single-isolate server is ~30–50 MB.
-Full report of this run: `benchmark/blackbox/REPORT.md`. A/B of two nitro
-builds: `run.sh --base <git-ref>` (see `benchmark/BENCHMARKING.md`).
+About 300k req/s is the load generator's ceiling on its two cores: nitro and
+dox both reach it on the light routes, so they tie there. With one server
+core and three for the generator, nitro is at 0.94–1.05× dox on those routes,
+1.5× on `/work` and 1.9× on the 4 KiB `POST`
+([how it got there](benchmark/blackbox/ANALYSIS-dox.md)).
 
-### vs ion_web
-
-[ion_web](https://pub.dev/packages/ion_web) 0.1.2 + ion_router 0.1.1 (a pure-Dart
-HTTP/1.1 server on `dart:io` sockets), same harness, 2026-10-25, 5 reps,
-order alternated per rep. Configurations match: 3 isolates each on the same 3
-pinned cores, AOT, keep-alive without a request cap, HTTP/1.1 only, a router +
-one middleware layer, synchronous handlers, no per-request timeout, no metrics,
-and byte-identical bodies **and** headers on every route (validated). nitro
-runs with `responseTiming`, `serverHeader`, `keepAliveHeader` and
-`collectMetrics` off so it sends exactly ion's headers.
-
-| route | nitro req/s | ion req/s | nitro p99 | ion p99 |
-|-------|------------:|----------:|----------:|--------:|
-| `/json` | **205k** | 108k | **0.93 ms** | 6.05 ms |
-| `/users/42` | **206k** | 119k | **1.04 ms** | 4.37 ms |
-| `/work` | **51k** | 25k | **3.54 ms** | 7.34 ms |
-| `/echo` (4 KB body) | **119k** | 73k | **1.16 ms** | 5.88 ms |
-| peak RSS | **49 MB** | 78 MB | | |
-
-Light routes are 1.7–1.9×, p50 within 0.1 ms; the gap is the tail. Full
-report: `benchmark/blackbox/REPORT-ion.md`. Rerun:
-
-```sh
-benchmark/blackbox/run.sh --cpus 0-5 --mem 7g --reps 5 --frameworks "nitro-native ion"
-```
+Full report of this run: `benchmark/blackbox/REPORT.md`; everything else,
+including the in-process driver for files, SSE and WebSocket:
+`benchmark/README.md`. A/B of two nitro builds: `run.sh --base <git-ref>`
+(see `benchmark/BENCHMARKING.md`).
 
 ## Developing
 

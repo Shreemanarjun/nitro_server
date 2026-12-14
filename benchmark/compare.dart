@@ -462,10 +462,10 @@ Future<void> _nitroSetup(NitroServer server) async {
       (request) => ResponseContext.jsonMap(request.queryParameters),
     );
     await server.get('/mw', (_) => ResponseContext.bytes(_routes['/hello']!));
-    // nitro's fastest JSON answer: a native JsonWriter driven straight into a
-    // C++ byte buffer. The schema's fixed strings (keys and the constant name/
-    // tag values in this payload) are interned once as JsonTokens so the hot
-    // loop never re-encodes them — only the varying id/score cross per record.
+    // nitro's fastest JSON answer: a JsonWriter driven straight into its byte
+    // buffer. The schema's fixed strings (keys and the constant name/tag values
+    // in this payload) are encoded once as JsonTokens so the hot loop never
+    // re-encodes them.
     final kId = JsonToken('id');
     final kName = JsonToken('name');
     final kTags = JsonToken('tags');

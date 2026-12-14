@@ -4650,29 +4650,151 @@ TEST(IsolateIoTest, BodiesReachTheIsolateInOrder) {
   close(up);
 }
 
-TEST(IsolateIoTest, PipelinedRequestsAreAnsweredInOrder) {
+namespace {
+
+/// One connection that sends [requests] in a single write: a pipelining
+/// client. The loop has polled until [heads] of them reached the isolate.
+struct Pipeline {
   LoopDriver d;
-  d.server->registerRoute(Method::Get, "", "/p", -1);
-  const int64_t port = d.start();
-  const int fd = connectTo((int)port);
-  ASSERT_GE(fd, 0);
-  sendStr(fd, "GET /p?n=1 HTTP/1.1\r\nHost: t\r\n\r\n"
-              "GET /p?n=2 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
-  ASSERT_TRUE(d.pollUntil([&] { return d.heads.size() == 1; }));
-  for (int i = 0; i < 5; i++) d.poll();
-  EXPECT_EQ(d.heads.size(), 1u);  // one in flight per connection
-  // Answered in place; the request behind it is parsed by the next poll.
-  d.respond(d.heads[0].id, 200, "one");
-  ASSERT_TRUE(d.pollUntil([&] { return d.heads.size() == 2; }));
-  EXPECT_EQ(d.heads[1].query, "n=2");
-  d.respond(d.heads[1].id, 200, "two");
-  const std::string all = d.readAllWhilePolling(fd);
+  int fd = -1;
+
+  void open(const std::string& requests, size_t heads) {
+    d.server->registerRoute(Method::Get, "", "/p", -1);
+    const int64_t port = d.start();
+    fd = connectTo((int)port);
+    ASSERT_GE(fd, 0);
+    ASSERT_TRUE(d.pollUntilIdle());  // accepted
+    sendStr(fd, requests);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // delivered
+    ASSERT_TRUE(d.pollUntil([&] { return !d.heads.empty(); }));
+    ASSERT_EQ(d.heads.size(), heads);  // one poll, one batch
+  }
+
+  ~Pipeline() {
+    if (fd >= 0) close(fd);
+  }
+
+  static bool readable(int fd, int ms) {
+    struct pollfd p = {fd, POLLIN, 0};
+    return poll(&p, 1, ms) > 0;
+  }
+};
+
+std::string getP(const std::string& query, const char* extra = "") {
+  return "GET /p?" + query + " HTTP/1.1\r\nHost: t\r\n" + extra + "\r\n";
+}
+
+}  // namespace
+
+TEST(IsolateIoTest, APipelinedRunIsOneBatchAndItsAnswersLeaveTogether) {
+  Pipeline t;
+  t.d.server->setHeldMaxForTesting(std::chrono::seconds(30));
+  t.open(getP("1") + getP("2") + getP("3"), 3);
+  if (HasFatalFailure()) return;
+  EXPECT_EQ(t.d.heads[0].query, "1");
+  EXPECT_EQ(t.d.heads[1].query, "2");
+  EXPECT_EQ(t.d.heads[2].query, "3");
+  EXPECT_EQ(t.d.server->inFlightRequests(), 3);
+  for (const auto& h : t.d.heads) t.d.respond(h.id, 200, "r" + h.query);
+  EXPECT_EQ(t.d.server->inFlightRequests(), 0);  // answered, for the handlers
+  EXPECT_FALSE(Pipeline::readable(t.fd, 50));    // held for the next poll
+  t.d.poll();
+  ASSERT_TRUE(Pipeline::readable(t.fd, 3000));
+  char buf[4096];
+  const ssize_t got = recv(t.fd, buf, sizeof buf, 0);  // the three, at once
+  ASSERT_GT(got, 0);
+  const std::string run(buf, (size_t)got);
+  const size_t r1 = run.find("\r\n\r\nr1HTTP/1.1 200 OK");
+  const size_t r2 = run.find("\r\n\r\nr2HTTP/1.1 200 OK");
+  ASSERT_NE(r1, std::string::npos);
+  ASSERT_NE(r2, std::string::npos);
+  EXPECT_LT(r1, r2);
+  EXPECT_EQ(run.substr(run.size() - 6), "\r\n\r\nr3");
+  // The connection is ready for more: a request alone, then another run.
+  sendStr(t.fd, getP("4"));
+  ASSERT_TRUE(t.d.pollUntil([&] { return t.d.heads.size() == 4; }));
+  t.d.respond(t.d.heads[3].id, 200, "r4");  // a batch of one: written in place
+  EXPECT_EQ(bodyOf(readOneResponse(t.fd)), "r4");
+  sendStr(t.fd, getP("5") + getP("6", "Connection: close\r\n"));
+  ASSERT_TRUE(t.d.pollUntil([&] { return t.d.heads.size() == 6; }));
+  t.d.respond(t.d.heads[4].id, 200, "r5");
+  t.d.respond(t.d.heads[5].id, 200, "r6");
+  const std::string rest = t.d.readAllWhilePolling(t.fd);  // closed after r6
+  EXPECT_NE(rest.find("r5"), std::string::npos);
+  EXPECT_LT(rest.find("r5"), rest.find("r6"));
+  EXPECT_NE(rest.find("Connection: close"), std::string::npos);
+}
+
+TEST(IsolateIoTest, APipelinedAnswerGivenBeforeItsTurnWaitsForIt) {
+  Pipeline t;
+  t.d.server->setHeldMaxForTesting(std::chrono::seconds(30));
+  t.open(getP("1") + getP("2") + getP("3", "Connection: close\r\n"), 3);
+  if (HasFatalFailure()) return;
+  // The handlers finish in the opposite order.
+  t.d.respond(t.d.heads[2].id, 200, "three");
+  t.d.respond(t.d.heads[1].id, 200, "two");
+  for (int i = 0; i < 5; i++) t.d.poll();
+  EXPECT_FALSE(Pipeline::readable(t.fd, 50));  // neither is first
+  t.d.respond(t.d.heads[0].id, 200, "one");
+  const std::string all = t.d.readAllWhilePolling(t.fd);
   const size_t one = all.find("one");
   const size_t two = all.find("two");
+  const size_t three = all.find("three");
   ASSERT_NE(one, std::string::npos);
   ASSERT_NE(two, std::string::npos);
+  ASSERT_NE(three, std::string::npos);
   EXPECT_LT(one, two);
-  close(fd);
+  EXPECT_LT(two, three);
+}
+
+TEST(IsolateIoTest, APipelinedStreamGivenBeforeItsTurnWaitsForIt) {
+  Pipeline t;
+  t.open(getP("1") + getP("2", "Connection: close\r\n"), 2);
+  if (HasFatalFailure()) return;
+  {  // the second request streams its answer while the first is unanswered
+    const UvReactor::CallerLoop own(t.d.loop);
+    const int64_t id = t.d.heads[1].id;
+    t.d.server->startStream(id, 200, {{"Content-Type", "text/plain"}});
+    t.d.server->sendStreamChunk(id, (const uint8_t*)"alpha", 5, false);
+    t.d.server->sendStreamChunk(id, (const uint8_t*)"beta", 4, true);
+  }
+  for (int i = 0; i < 5; i++) t.d.poll();
+  EXPECT_FALSE(Pipeline::readable(t.fd, 50));
+  t.d.respond(t.d.heads[0].id, 200, "first");
+  const std::string all = t.d.readAllWhilePolling(t.fd);
+  const size_t first = all.find("first");
+  const size_t alpha = all.find("5\r\nalpha\r\n");
+  const size_t beta = all.find("4\r\nbeta\r\n0\r\n\r\n");
+  ASSERT_NE(first, std::string::npos);
+  ASSERT_NE(alpha, std::string::npos);
+  ASSERT_NE(beta, std::string::npos);
+  EXPECT_LT(first, alpha);
+  EXPECT_LT(alpha, beta);
+}
+
+TEST(IsolateIoTest, OnlyPlainHandlerRequestsJoinAPipelinedRun) {
+  Pipeline t;
+  // The second request has no route: the engine answers it, in its turn.
+  t.open(getP("1") + "GET /none HTTP/1.1\r\nHost: t\r\n\r\n" +
+             getP("3", "Connection: close\r\n"),
+         1);
+  if (HasFatalFailure()) return;
+  for (int i = 0; i < 5; i++) t.d.poll();
+  EXPECT_EQ(t.d.heads.size(), 1u);
+  EXPECT_FALSE(Pipeline::readable(t.fd, 50));  // no 404 ahead of the first
+  t.d.respond(t.d.heads[0].id, 200, "one");
+  ASSERT_TRUE(t.d.pollUntil([&] { return t.d.heads.size() == 2; }));
+  EXPECT_EQ(t.d.heads[1].query, "3");
+  t.d.respond(t.d.heads[1].id, 200, "three");
+  const std::string all = t.d.readAllWhilePolling(t.fd);
+  const size_t one = all.find("one");
+  const size_t missing = all.find("404 Not Found");
+  const size_t three = all.find("three");
+  ASSERT_NE(one, std::string::npos);
+  ASSERT_NE(missing, std::string::npos);
+  ASSERT_NE(three, std::string::npos);
+  EXPECT_LT(one, missing);
+  EXPECT_LT(missing, three);
 }
 
 TEST(IsolateIoTest, AnAnswerTheSocketCannotTakeAtOnceIsQueued) {
@@ -4789,14 +4911,14 @@ struct BatchOfTwo {
   LoopDriver d;
   int a = -1, b = -1;
 
-  void open(const std::string& extraOnA = "") {
+  void open() {
     const int64_t port = d.start();
     a = connectTo((int)port);
     b = connectTo((int)port);
     ASSERT_GE(a, 0);
     ASSERT_GE(b, 0);
     ASSERT_TRUE(d.pollUntilIdle());  // both accepted
-    sendStr(a, "GET /x?a HTTP/1.1\r\nHost: t\r\n\r\n" + extraOnA);
+    sendStr(a, "GET /x?a HTTP/1.1\r\nHost: t\r\n\r\n");
     sendStr(b, "GET /x?b HTTP/1.1\r\nHost: t\r\n\r\n");
     settle();
     ASSERT_TRUE(d.pollUntil([&] { return !d.heads.empty(); }));
@@ -4815,18 +4937,18 @@ TEST(IsolateIoTest, AnswersToABatchLeaveTogetherAtTheNextPoll) {
   BatchOfTwo t;
   t.d.server->setHeldMaxForTesting(std::chrono::seconds(30));
   t.d.server->registerRoute(Method::Get, "", "/x", -1);
-  // A pipelines a second request behind its first.
-  t.open("GET /x?a2 HTTP/1.1\r\nHost: t\r\n\r\n");
+  t.open();
   if (HasFatalFailure()) return;
   for (const auto& h : t.d.heads) t.d.respond(h.id, 200, h.query);
   EXPECT_EQ(t.d.server->inFlightRequests(), 0);  // answered, for the handlers
   EXPECT_FALSE(readableWithin(t.a, 50));
   EXPECT_FALSE(readableWithin(t.b, 0));
-  // The next poll writes both, then parses what A had pipelined.
-  ASSERT_TRUE(t.d.pollUntil([&] { return t.d.heads.size() == 3; }));
+  t.d.poll();  // writes both
   EXPECT_EQ(bodyOf(readOneResponse(t.a)), "a");
   EXPECT_EQ(bodyOf(readOneResponse(t.b)), "b");
   // A batch of one has nothing to leave with: answered in place.
+  sendStr(t.a, "GET /x?a2 HTTP/1.1\r\nHost: t\r\n\r\n");
+  ASSERT_TRUE(t.d.pollUntil([&] { return t.d.heads.size() == 3; }));
   EXPECT_EQ(t.d.heads[2].query, "a2");
   t.d.respond(t.d.heads[2].id, 200, "alone");
   EXPECT_EQ(bodyOf(readOneResponse(t.a)), "alone");
@@ -4946,6 +5068,151 @@ TEST(IsolateIoTest, AClaimDoesNotOutliveTheStartItWasMadeFor) {
   EXPECT_EQ(engine.loopCountForTesting(), 1u);
   engine.stop();
 }
+
+#ifdef NITRO_SERVER_HTTP2
+namespace {
+
+/// An nghttp2 client with several streams on one h2c connection, fed by hand
+/// so the test decides when the loop polls.
+struct H2Streams {
+  nghttp2_session* session = nullptr;
+  std::map<int32_t, std::string> bodies;
+  std::set<int32_t> closed;
+  int fd = -1;
+
+  explicit H2Streams(int socket) : fd(socket) {
+    nghttp2_session_callbacks* cbs = nullptr;
+    nghttp2_session_callbacks_new(&cbs);
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(
+        cbs, [](nghttp2_session*, uint8_t, int32_t id, const uint8_t* d,
+                size_t n, void* self) {
+          ((H2Streams*)self)->bodies[id].append((const char*)d, n);
+          return 0;
+        });
+    nghttp2_session_callbacks_set_on_stream_close_callback(
+        cbs, [](nghttp2_session*, int32_t id, uint32_t, void* self) {
+          ((H2Streams*)self)->closed.insert(id);
+          return 0;
+        });
+    nghttp2_session_client_new(&session, cbs, this);
+    nghttp2_session_callbacks_del(cbs);
+    nghttp2_submit_settings(session, NGHTTP2_FLAG_NONE, nullptr, 0);
+  }
+  ~H2Streams() {
+    nghttp2_session_del(session);
+    close(fd);
+  }
+
+  int32_t get(const std::string& path) {
+    const nghttp2_nv nv[] = {
+        {(uint8_t*)":method", (uint8_t*)"GET", 7, 3, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t*)":scheme", (uint8_t*)"http", 7, 4, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t*)":authority", (uint8_t*)"x", 10, 1, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t*)":path", (uint8_t*)path.data(), 5, path.size(),
+         NGHTTP2_NV_FLAG_NONE}};
+    return nghttp2_submit_request(session, nullptr, nv, 4, nullptr, nullptr);
+  }
+
+  /// Everything queued goes out as one write: the server reads it in one go.
+  void flush() {
+    std::string out;
+    const uint8_t* frame = nullptr;
+    for (ssize_t n; (n = nghttp2_session_mem_send(session, &frame)) > 0;)
+      out.append((const char*)frame, (size_t)n);
+    sendStr(fd, out);
+  }
+
+  /// Takes in what the server has written so far.
+  void drain() {
+    uint8_t buf[16384];
+    while (readableWithin(fd, 50)) {
+      const ssize_t n = read(fd, buf, sizeof buf);
+      if (n <= 0) return;
+      nghttp2_session_mem_recv(session, buf, (size_t)n);
+    }
+  }
+};
+
+/// One h2c connection whose three streams reach the isolate in one batch.
+struct BatchOfStreams {
+  LoopDriver d;
+  std::unique_ptr<H2Streams> client;
+  std::map<std::string, int32_t> streamOf;  // by query
+
+  void open() {
+    d.server->registerRoute(Method::Get, "", "/x", -1);
+    const int64_t port = d.start();
+    const int fd = connectTo((int)port);
+    ASSERT_GE(fd, 0);
+    ASSERT_TRUE(d.pollUntilIdle());  // accepted
+    client = std::make_unique<H2Streams>(fd);
+    for (const char* q : {"a", "b", "c"})
+      streamOf[q] = client->get(std::string("/x?") + q);
+    client->flush();
+    settle();
+    ASSERT_TRUE(d.pollUntil([&] { return !d.heads.empty(); }));
+    ASSERT_EQ(d.heads.size(), 3u);  // one poll read all three
+    client->drain();                // the server's SETTINGS
+    ASSERT_TRUE(client->closed.empty());
+  }
+
+  void respond(const LoopDriver::Head& h) {
+    const UvReactor::CallerLoop own(d.loop);
+    d.server->respond(h.id, 200, {{"content-type", "text/plain"}},
+                      (const uint8_t*)h.query.data(), h.query.size());
+  }
+};
+
+}  // namespace
+
+TEST(IsolateIoTest, Http2AnswersToABatchLeaveTogetherAtTheNextPoll) {
+  BatchOfStreams t;
+  t.d.server->setHeldMaxForTesting(std::chrono::seconds(30));
+  t.open();
+  if (HasFatalFailure()) return;
+  for (const auto& h : t.d.heads) t.respond(h);
+  EXPECT_EQ(t.d.server->inFlightRequests(), 0);  // answered, for the handlers
+  EXPECT_FALSE(readableWithin(t.client->fd, 50));
+  t.d.poll();  // writes the three
+  t.client->drain();
+  EXPECT_EQ(t.client->closed.size(), 3u);
+  for (const auto& [query, stream] : t.streamOf)
+    EXPECT_EQ(t.client->bodies[stream], query);
+  // A batch of one has nothing to leave with: answered in place.
+  const int32_t alone = t.client->get("/x?alone");
+  t.client->flush();
+  settle();
+  ASSERT_TRUE(t.d.pollUntil([&] { return t.d.heads.size() == 4; }));
+  t.respond(t.d.heads[3]);
+  t.client->drain();
+  EXPECT_EQ(t.client->bodies[alone], "alone");
+}
+
+TEST(IsolateIoTest, AnHttp2AnswerDoesNotWaitForAnIsolateThatStopsPolling) {
+  BatchOfStreams t;
+  t.open();
+  if (HasFatalFailure()) return;
+  // One handler answers, the next one never returns: no poll follows.
+  t.respond(t.d.heads[0]);
+  ASSERT_TRUE(readableWithin(t.client->fd, 3000));
+  t.client->drain();
+  const int32_t stream = t.streamOf[t.d.heads[0].query];
+  EXPECT_EQ(t.client->closed, std::set<int32_t>{stream});
+  EXPECT_EQ(t.client->bodies[stream], t.d.heads[0].query);
+}
+
+TEST(IsolateIoTest, HeldHttp2AnswersAreWrittenWhenTheLoopCloses) {
+  BatchOfStreams t;
+  t.d.server->setHeldMaxForTesting(std::chrono::seconds(30));
+  t.open();
+  if (HasFatalFailure()) return;
+  for (const auto& h : t.d.heads) t.respond(h);
+  t.d.server->stop();
+  t.client->drain();
+  for (const auto& [query, stream] : t.streamOf)
+    EXPECT_EQ(t.client->bodies[stream], query);
+}
+#endif  // NITRO_SERVER_HTTP2
 
 // An engine is started again under the same key after a hot restart. A drain
 // that ended the previous run must not make the new one refuse connections.

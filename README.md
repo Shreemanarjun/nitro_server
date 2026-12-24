@@ -1,6 +1,6 @@
 # nitro_server
 
-HTTP/1.1 + HTTP/2 + WebSocket server for Dart and Flutter. Native C++ engine
+HTTP/1.1 + HTTP/2 + WebSocket server for Dart, Flutter, and DartNative. Native C++ engine
 (libuv, via [Nitro](https://pub.dev/packages/nitro) FFI) does accept / parse /
 route / write on every core; handlers run in Dart. Client library:
 [`nitro_http`](https://github.com/Shreemanarjun/nitro_http).
@@ -21,6 +21,7 @@ Full entrypoint to copy: [`bin/server.dart`](bin/server.dart) (routes, OpenAPI,
 metrics, dashboard, drain, hot reload, env config).
 
 - [Install](#install)
+- [DartNative](#dartnative)
 - [Build from source](#build-from-source)
 - [CLI](#cli)
 - [Routes](#routes)
@@ -41,17 +42,17 @@ metrics, dashboard, drain, hot reload, env config).
 ## Install
 
 ```sh
-dart pub add nitro_server      # Dart CLI / server
+dart pub add nitro_server      # Dart CLI and server app
 flutter pub add nitro_server   # Flutter app (same package)
 ```
 
 - Plain Dart package: no Flutter SDK needed.
 - macOS, Linux, Windows (Dart or Flutter): the build hook downloads the
-  verified prebuilt engine; `dart build cli` / the Flutter build bundles it.
-- Android and iOS (Flutter): the build hook compiles the engine and a vendored
-  libuv with the toolchain Flutter provides (NDK / Xcode); nothing to install.
-  TLS, brotli and HTTP/2 are not compiled in on mobile (terminate TLS at a
-  proxy, or serve plain HTTP on the device).
+  verified prebuilt engine; `dart build cli` and the Flutter build bundle it.
+- Android and iOS (Flutter and DartNative): the build hook compiles the engine
+  and a vendored libuv with the toolchain the host provides (NDK and Xcode);
+  nothing to install. TLS, brotli and HTTP/2 are not compiled in on mobile
+  (terminate TLS at a proxy, or serve plain HTTP on the device).
 - Prebuilts are self-contained (libuv, OpenSSL, brotli, nghttp2 linked in;
   libstdc++ too on Linux). Minimum hosts: Linux glibc 2.35 (Ubuntu 22.04,
   Debian 12 or newer), macOS 14, Windows 10 x64. Older hosts build from
@@ -61,6 +62,39 @@ flutter pub add nitro_server   # Flutter app (same package)
   `NITRO_SERVER_PREBUILT_BASE_URL` points at a mirror.
 - Do not `dart compile exe` a nitro_server program (no build hook, no engine).
   Use `dart build cli` or the CLI below.
+
+## DartNative
+
+`nitro_server` is a plain Dart package with no Flutter plugin classes, so DartNative apps on Android and iOS use the same public API and the same native build hook.
+
+```yaml
+dependencies:
+  dartnative: ^1.0.0
+  dartnative_ios: ^1.0.0
+  dartnative_android: ^1.0.0
+  nitro: ^1.0.0
+  nitro_server: ^1.1.1
+```
+
+The hook in `hook/build.dart` compiles the C++ engine and the vendored libuv from source for the target Android or iOS architecture and declares the result as the native code asset `package:nitro_server/nitro_server`. The generated `@Native` bindings resolve that asset at run time, so no manual library loading, no plugin registration, and no Flutter engine are required. Build and run the app with the usual DartNative commands (`dn pub get`, `dn run`, `dn build`).
+
+Probe builds verified on this repository:
+
+```sh
+dn pub get
+dn build apk --debug
+dn build apk --release
+dn build ios --debug --simulator
+dn build ios --release --no-codesign
+```
+
+- The Android debug and release APKs bundle `libnitro_server.so` for arm64-v8a and x86_64.
+- The iOS simulator and device builds bundle `Frameworks/nitro_server.framework`.
+- DartNative targets Android and iOS only. macOS, Linux, Windows, and web remain Flutter or standalone Dart targets.
+- Mobile builds leave out TLS, brotli, and HTTP/2. Terminate TLS at a proxy or serve plain HTTP on the device.
+- On iOS the server serves only in the foreground. On Android a foreground service is needed to keep serving in the background.
+- Do not use `dart compile exe`; use `dart build cli` so the build hook can bundle the engine.
+- The bridge is generated with `nitro_generator` 1.0.0 against `nitro` 1.0.0.
 
 ## Build from source
 
@@ -759,8 +793,8 @@ try {
 ## Limits
 
 - Platforms: macOS, Linux, Windows (Dart and Flutter), iOS and Android
-  (Flutter; iOS serves only in the foreground, Android needs a foreground
-  service to keep serving in the background). No web.
+  (Flutter and DartNative; iOS serves only in the foreground, Android needs a
+  foreground service to keep serving in the background). No web.
 - HTTP/3 not implemented; terminate it at a proxy.
 - TLS/brotli are build-time (prebuilts have both).
 - Not serverless: a persistent process.

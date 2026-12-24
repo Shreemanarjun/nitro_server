@@ -73,7 +73,7 @@ dependencies:
   dartnative_ios: ^1.0.0
   dartnative_android: ^1.0.0
   nitro: ^1.0.0
-  nitro_server: ^1.1.1
+  nitro_server: ^1.1.2
 ```
 
 The hook in `hook/build.dart` compiles the C++ engine and the vendored libuv from source for the target Android or iOS architecture and declares the result as the native code asset `package:nitro_server/nitro_server`. The generated `@Native` bindings resolve that asset at run time, so no manual library loading, no plugin registration, and no Flutter engine are required. Build and run the app with the usual DartNative commands (`dn pub get`, `dn run`, `dn build`).

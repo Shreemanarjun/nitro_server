@@ -1,3 +1,14 @@
+## 1.1.2
+
+- Upgraded to Nitro 1.0.0 (`nitro` / `nitro_generator` 1.0.0 -> regenerated with
+  `nitro_generator` 1.0.1); every native, Kotlin, Swift and web bridge is
+  regenerated and the vendored `nitro_worker_pool.h` / `nitro_completion_batch.h`
+  headers are refreshed. Instance ids stay within JavaScript's exact 53-bit
+  integer range.
+- Documented DartNative support for Android and iOS (Flutter and plain Dart
+  keep the same API); mobile builds compile the C++ engine and vendored libuv
+  from source through `hook/build.dart`.
+
 ## 1.1.1
 
 Numbers: HttpArena, two server cores, against 1.1.0.

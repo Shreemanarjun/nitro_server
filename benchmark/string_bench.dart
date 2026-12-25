@@ -128,9 +128,7 @@ void main() {
   print(
     '  → JsonWriter(+toBytes) is ${(b / aFull).toStringAsFixed(2)}x the dart:convert baseline',
   );
-  print(
-    '  → toBytes() copy costs ${aFull - a} ns at $size bytes',
-  );
+  print('  → toBytes() copy costs ${aFull - a} ns at $size bytes');
 
   // B2. String-value-heavy payload — isolates writeString (escape and encode
   // in one pass, straight into the buffer).

@@ -53,6 +53,18 @@ void main() {
     expect(head, contains('x-server: acme'));
   });
 
+  test('collectMetrics and responseTiming both false still answers', () async {
+    final server = await NitroServer.bind(
+      const ServerConfig(collectMetrics: false, responseTiming: false),
+    );
+    await server.get('/h', (_) => ResponseContext.text('ok'));
+    final head = await rawHead(server.port);
+    await server.close();
+    expect(head, contains('200 OK'));
+    expect(head, contains('ok'));
+    expect(head, isNot(contains('Server-Timing')));
+  });
+
   test('collectMetrics: false records nothing; default records', () async {
     for (final on in [true, false]) {
       final server = await NitroServer.bind(ServerConfig(collectMetrics: on));

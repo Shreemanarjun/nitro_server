@@ -333,6 +333,29 @@ void main() {
       w.dispose();
     });
 
+    test('writeTemplatedArray rejects a non-finite double column value', () {
+      final w = JsonWriter();
+      expect(
+        () => w.writeTemplatedArray(
+          [JsonToken('['), JsonToken(']')],
+          [
+            DoubleColumn(Float64List.fromList([double.nan])),
+          ],
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => w.writeTemplatedArray(
+          [JsonToken('['), JsonToken(']')],
+          [
+            DoubleColumn(Float64List.fromList([double.infinity])),
+          ],
+        ),
+        throwsArgumentError,
+      );
+      w.dispose();
+    });
+
     test('writeRaw injects a pre-encoded fragment verbatim', () {
       expect(enc((w) => w.writeRaw('[1,2,3]')), utf8.encode('[1,2,3]'));
     });

@@ -465,11 +465,11 @@ jobs:
             if ! NITRO_RESET_DIAG=1 bash tool/coverage.sh >"run_$i.log" 2>&1; then
               echo "### REPRODUCED on run $i"
               echo "--- emitter lifecycle (resolve / addEmitter / removeEmitter, full) ---"
-              grep -E "RDIAG resolve|addEmitter|removeEmitter" "run_$i.log"
+              grep -E "RDIAG resolve|addEmitter|removeEmitter" "run_$i.log" || true
               echo "--- last 200 lifecycle lines (stall = last stage before a time gap) ---"
-              grep RDIAG "run_$i.log" | tail -200
+              grep RDIAG "run_$i.log" | tail -200 || true
               echo "--- failure context ---"
-              grep -E "stragglers|PEM cert|TimeoutException|Error:|[0-9]+ tests" "run_$i.log" | tail -40
+              grep -E "stragglers|PEM cert|TimeoutException|Error:|[0-9]+ tests" "run_$i.log" | tail -40 || true
               hit=1
               break
             fi

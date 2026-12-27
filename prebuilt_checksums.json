@@ -34,5 +34,12 @@
     "libnitro_server-linux-arm64.so": "9701efefef832a5fe05e25017c1b26e06052ef0917e09f1def2251e7f748adad",
     "libnitro_server-linux-x64.so": "0632c69790943208eab7878cf63066700dae7af4f1862172670742cd6af3de03",
     "libnitro_server-windows-x64.dll": "710447d890dd0ccff2c71274593b063985db5a5b90feff2c87d00681fe2cbb48"
+  },
+  "1.1.4": {
+    "libnitro_server-macos-arm64.dylib": "d5ec54bbe3be90de3a93fd779f1cfc06daf8f396b33f1a731eaf293914cc97bb",
+    "libnitro_server-macos-x64.dylib": "2538e39c7f815aa637156d850411ad80efac078c4578d755654123629e583590",
+    "libnitro_server-linux-arm64.so": "e6c0958c6ade3228a0a334ba99b2b9e8c67d3da18c8caf055c341e92f55bf192",
+    "libnitro_server-linux-x64.so": "f4d02d58e13d47f855bea044026976aa2a3e47c2d956971b442c435317e78ca8",
+    "libnitro_server-windows-x64.dll": "1921c112ed3b5fd9d7d77f912f4af1a186ade69a6674a4b47b682dd02b07293b"
   }
 }

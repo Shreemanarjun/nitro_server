@@ -1,3 +1,7 @@
+## Unreleased
+
+- Upgraded to Nitro 1.1.0 (`nitro` / `nitro_generator` / `nitro_annotations` 1.1.0), regenerated every bridge and refreshed the vendored runtime headers (shared Dart bridge bootstrap, lazy registration, packed-53 instance-id layout).
+
 ## 1.1.3
 
 - Signed desktop prebuilt engines for macOS (arm64/x64), Linux (arm64/x64) and Windows x64 are attached to the `v1.1.3` GitHub release and locked in `prebuilt_checksums.json` with checksum and Sigstore verification. `nitro_server` 1.1.2 shipped without a lock entry and built from source.

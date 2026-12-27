@@ -72,7 +72,7 @@ dependencies:
   dartnative: ^1.0.0
   dartnative_ios: ^1.0.0
   dartnative_android: ^1.0.0
-  nitro: ^1.0.0
+  nitro: ^1.1.0
   nitro_server: ^1.1.3
 ```
 
@@ -94,7 +94,7 @@ dn build ios --release --no-codesign
 - Mobile builds leave out TLS, brotli, and HTTP/2. Terminate TLS at a proxy or serve plain HTTP on the device.
 - On iOS the server serves only in the foreground. On Android a foreground service is needed to keep serving in the background.
 - Do not use `dart compile exe`; use `dart build cli` so the build hook can bundle the engine.
-- The bridge is generated with `nitro_generator` 1.0.0 against `nitro` 1.0.0.
+- The bridge is generated with `nitro_generator` 1.0.0 against `nitro` 1.1.0.
 
 ## Build from source
 
